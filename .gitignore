@@ -1,0 +1,12 @@
+__pycache__/
+*.log
+*.err
+config.json
+android/.gradle/
+android/app/build/
+
+.trae/
+android/build-scripts/*.log
+android/build-scripts/*.done
+android/build-scripts/*.tar.gz
+import-report.md
