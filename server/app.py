@@ -6025,12 +6025,22 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
         if _last:
             pre = {"cat1": _last.get("cat1", ""), "cat2": _last.get("cat2", ""), "account": _last.get("account", ""), "member": _last.get("member", DEFAULT_MEMBER), "merchant": _last.get("merchant", "")}
         _rf = get("refund_of", "")
+        _is_refund = False
         if _rf:
             _orig = next((x for x in recs if x["uuid"] == _rf), None)
             if _orig and _orig["type"] == "支出" and not is_refund(_orig):
+                _is_refund = True
+                ledger = _orig.get("ledger", ledger)
+                _note = _orig.get("note", "")
                 pre = {"type": "支出", "refund_of": _rf,
+                       "amount": _orig.get("amount", ""),
                        "cat1": _orig.get("cat1", ""), "cat2": _orig.get("cat2", ""),
-                       "account": _orig.get("account", ""), "member": _orig.get("member", DEFAULT_MEMBER)}
+                       "account": _orig.get("account", ""), "member": _orig.get("member", DEFAULT_MEMBER),
+                       "merchant": _orig.get("merchant", ""), "tags": _orig.get("tags") or [],
+                       "note": ("退款：" + _note) if _note else "退款"}
+            else:
+                # 退款只针对支出；收入/转账等点了不套用最近支出默认值，避免误记
+                pre = {"type": "支出"}
         else:
             # URL 预填：type/account/account2/amount（卡片页「还款」按钮等入口）
             for _k in ("type", "account", "account2", "amount", "cat1", "cat2", "member"):
@@ -6042,7 +6052,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 '<div class="form-row"><label>附件</label>'
                 '<input type="file" name="attach" multiple accept="image/*,.pdf"></div>'
                 '<div class="form-actions"><button type="submit">保存</button></div></form>')
-        self._send(page("记一笔", "", body, tab="add",
+        self._send(page("记退款" if _is_refund else "记一笔", "", body, tab="add",
                         ledger_html=ledger_select(recs, ledger, attrs=' form="addForm"')))
 
     def _record_detail(self, recs, get):
@@ -6066,8 +6076,8 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 + _render_attachments(r.get("attachments", []), detail=True)
                 + f'<div class="form-actions" style="display:flex;gap:8px">'
                 f'<a class="btn btn-danger btn-sm" style="flex:1" href="/delete?id={uid}">删除</a>'
-                f'<a class="btn btn-ghost btn-sm" style="flex:1" href="/add?refund_of={uid}&ledger={quote(r["ledger"])}">退款</a>'
-                f'<a class="btn" style="flex:1;text-align:center" href="/edit?id={uid}">编辑</a>'
+                + (f'<a class="btn btn-ghost btn-sm" style="flex:1" href="/add?refund_of={uid}&ledger={quote(r["ledger"])}">退款</a>' if r["type"] == "支出" and not is_refund(r) else '')
+                + f'<a class="btn" style="flex:1;text-align:center" href="/edit?id={uid}">编辑</a>'
                 f'<a class="btn btn-ghost btn-sm" style="flex:1" href="javascript:history.back()">返回</a></div>')
         self._send(page(r["type"], r["ledger"], body, tab="month"))
 
