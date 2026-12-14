@@ -2850,6 +2850,9 @@ select.ledger-pill{width:auto;max-width:42vw;min-height:34px;padding:4px 26px 4p
 button,.btn{border-radius:999px;padding:11px 22px;min-height:46px}
 .btn-ghost{background:var(--card);color:var(--primary-dark);border:1.5px solid var(--primary)}
 .btn-ghost:hover{background:var(--card);opacity:.85}
+.btn-sm{padding:7px 8px;min-height:36px;font-size:14px;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;line-height:1.2}
+.top-actions{display:flex;gap:8px;margin-bottom:12px}
+.top-actions .btn{flex:1}
 .btn-danger{background:var(--card);color:var(--red);border:1.5px solid var(--red)}
 .btn-danger:hover{background:var(--card);opacity:.85}
 input,select,textarea{border-radius:12px;background:var(--card);border-color:var(--line)}
@@ -3124,6 +3127,8 @@ details.bill-fold{margin-top:12px}
 .ops a.icon-btn{width:32px;height:32px;display:inline-flex;align-items:center;justify-content:center;
   border-radius:8px;color:var(--muted);text-decoration:none;flex:none}
 .ops a.icon-btn svg{width:16px;height:16px;display:block}
+.ops a.icon-btn.edit{color:var(--muted);opacity:.38;transition:opacity .15s,color .15s}
+.ops a.icon-btn.edit:hover,.ops a.icon-btn.edit:focus-visible,.ops a.icon-btn.edit:active{color:var(--ink);opacity:.9}
 .ops a.icon-btn:active{background:rgba(120,130,145,.16)}
 .ops a.icon-btn.del{color:var(--red)}
 td.ops-cell{white-space:nowrap;text-align:right}
@@ -3360,7 +3365,7 @@ def rec_ops(r, show_rb=True):
         rb_btn = (f'<a class="icon-btn rb" href="{href}" title="报销处理" aria-label="报销" '
                   f'onclick="event.stopPropagation()">{_ICON_RB}</a>')
     return (f'<span class="ops">{rb_btn}'
-            f'<a class="icon-btn" href="/edit?id={uuid}" title="改" aria-label="改" '
+            f'<a class="icon-btn edit" href="/edit?id={uuid}" title="改" aria-label="改" '
             f'onclick="event.stopPropagation()">{_ICON_EDIT}</a></span>')
 
 
@@ -4547,10 +4552,9 @@ class Handler(BaseHTTPRequestHandler):
             grouped[g] = sort_accounts(grouped[g], recs)
         n_hidden = sum(1 for a in names if a in hid)
         if show_hidden:
-            toggle = ('<p><a class="btn" href="/accounts">只看显示的账户</a>'
-                      '　<span class="muted">下面灰色的是已隐藏的账户</span></p>')
+            toggle = '<a class="btn btn-ghost btn-sm" style="flex:1" href="/accounts">只看显示的</a>'
         elif n_hidden:
-            toggle = (f'<p><a class="btn" href="/accounts?show_hidden=1">显示已隐藏（{n_hidden} 个）</a></p>')
+            toggle = (f'<a class="btn btn-ghost btn-sm" style="flex:1" href="/accounts?show_hidden=1">已隐藏（{n_hidden}）</a>')
         else:
             toggle = ""
 
@@ -4600,10 +4604,13 @@ class Handler(BaseHTTPRequestHandler):
         hero = (f'<div class="hero"><div class="k">净资产</div>'
                 f'<div class="big">{money(net)}</div>'
                 f'<div class="sub">总资产 {money(total_assets)} · 总负债 {money(total_liab)}</div></div>')
-        body = (hero + '<p><a class="btn" href="/cards">信用卡还款看板</a>　'
-                '<a class="btn" href="/billing">按月账单</a></p>' + toggle +
+        body = (hero + '<div class="top-actions">'
+                '<a class="btn btn-sm" style="flex:1.2" href="/cards">信用卡还款看板</a>'
+                '<a class="btn btn-ghost btn-sm" style="flex:1" href="/billing">按月账单</a>'
+                + toggle + '</div>'
+                + ('<p class="muted" style="margin:-4px 0 8px">灰色的是已隐藏的账户</p>' if show_hidden else '') +
                 "".join(group_card(g) for g in groups) +
-                '<p><a class="btn" href="/settings/accounts">去设置页管理隐藏的账户</a></p>')
+                '<p><a class="btn btn-ghost btn-sm" href="/settings/accounts">去设置页管理隐藏的账户</a></p>')
         self._send(page("账户", "", body, tab="accounts"))
 
     def _account_detail(self, recs, get):
@@ -4678,10 +4685,10 @@ class Handler(BaseHTTPRequestHandler):
                       f'<span class="tot">{money(endshown)}<br><span class="cnt">{endlabel}</span></span>'
                       f'<span class="chev">⌄</span></summary>'
                       f'<div class="acct-recs">{rec_html}</div></details>')
-        body = ('<div style="display:flex;gap:8px;margin-bottom:12px">'
-                f'<a class="btn btn-ghost" style="flex:1;text-align:center" href="/accounts">← 返回账户</a>'
-                f'<a class="btn btn-ghost" style="flex:1;text-align:center" href="/billing?account={quote(name)}">账单页</a>'
-                f'<a class="btn btn-ghost" style="flex:1;text-align:center" href="/settings/accounts?edit={quote(encode_entity("account", name, "", ""))}">账户设置</a></div>'
+        body = ('<div class="top-actions">'
+                f'<a class="btn btn-ghost btn-sm" href="/accounts">← 返回账户</a>'
+                f'<a class="btn btn-ghost btn-sm" href="/billing?account={quote(name)}">账单页</a>'
+                f'<a class="btn btn-ghost btn-sm" href="/settings/accounts?edit={quote(encode_entity("account", name, "", ""))}">账户设置</a></div>'
                 + hero + cards)
         self._send(page(name, "", body, tab="accounts"))
 
@@ -5824,11 +5831,13 @@ document.addEventListener("input",function(e){if(e.target.id==="catSearch")rende
 
 var loanTabs=document.getElementById("loanTabs");
 var catByType={};
+var IS_EDIT=__IS_EDIT__;
+if(IS_EDIT){catByType[document.getElementById("typeSel").value]=[document.getElementById("cat1").value,document.getElementById("cat2").value,document.getElementById("account").value,document.getElementById("account2").value];}
 function setType(t){var prev=document.getElementById("typeSel").value;
 catByType[prev]=[document.getElementById("cat1").value,document.getElementById("cat2").value,document.getElementById("account").value,document.getElementById("account2").value];
 document.getElementById("typeSel").value=t;
 if(!catByType[t]&&CATDEFAULTS[t])catByType[t]=CATDEFAULTS[t].slice();if(["借入","借出","还款","收款"].indexOf(t)!==-1&&catByType[t])catByType[t][1]=t;
-if(catByType[t]){if(catByType[t][2]){document.getElementById("account").value=catByType[t][2];syncFieldBtn("账户",catByType[t][2]);}if(catByType[t][3]){document.getElementById("account2").value=catByType[t][3];syncFieldBtn("账户2",catByType[t][3]);}document.getElementById("cat1").value=catByType[t][0];document.getElementById("cat2").value=catByType[t][1];var pb=document.getElementById("catPickBtn");if(pb&&catByType[t][1])pb.textContent=catByType[t][1];}
+if(catByType[t]){if(catByType[t][2]){document.getElementById("account").value=catByType[t][2];syncFieldBtn("账户",catByType[t][2]);}if(catByType[t][3]){document.getElementById("account2").value=catByType[t][3];syncFieldBtn("账户2",catByType[t][3]);}document.getElementById("cat1").value=catByType[t][0];document.getElementById("cat2").value=catByType[t][1];var pb=document.getElementById("catPickBtn");if(pb)pb.textContent=catByType[t][1]||"选择类别";}
 if(window._cat2Items!==undefined){var _cl=(t==="收入")?INCCATS:((t==="转账")?TRANCATS:((["借入","借出","还款","收款"].indexOf(t)!==-1)?[t]:ALLCATS2));window._cat2Items=_cl.map(function(k){return [k,0];});}
 var rb=document.querySelector(".field-tab[data-f=报销]");if(rb)rb.style.display=(t==="支出")?"":"none";var b2=document.querySelector(".field-tab[data-f=账户2]");if(b2)b2.style.display=(t==="收入"||t==="支出")?"none":"";var ar=document.querySelector(".field-tab[data-f=→]");if(ar){ar.style.display=(t==="收入"||t==="支出")?"none":"";ar.textContent="→";}["成员","商家"].forEach(function(f){var b=document.querySelector(".field-tab[data-f="+f+"]");if(b)b.style.display=(t==="收入"||t==="支出")?"":"none";});
 var iw=document.getElementById("interestWrap");if(iw)iw.style.display=(["借入","借出","还款","收款"].indexOf(t)!==-1)?"flex":"none";
@@ -5843,11 +5852,13 @@ if(t==="借贷"){loanTabs.style.display="flex";var cur=document.querySelector(".
 else{loanTabs.style.display="none";setType(t);}});});
 document.querySelectorAll(".loan-tab").forEach(function(b){b.addEventListener("click",function(){
 document.querySelectorAll(".loan-tab").forEach(function(x){x.classList.remove("on");});b.classList.add("on");setType(b.getAttribute("data-t"));});});
-if(["借入","借出","还款","收款"].indexOf(document.getElementById("typeSel").value)!==-1)loanTabs.style.display=(["借入","借出","还款","收款"].indexOf(t)!==-1)?"flex":"none";
+if(["借入","借出","还款","收款"].indexOf(document.getElementById("typeSel").value)!==-1)loanTabs.style.display="flex";
 setType(document.getElementById("typeSel").value);
+function markCatCells(){document.querySelectorAll(".cat-cell[data-c2]").forEach(function(b){b.classList.toggle("on",b.getAttribute("data-c2")===document.getElementById("cat2").value&&(b.getAttribute("data-c1")||"")===(document.getElementById("cat1").value||""));});}
+markCatCells();
 document.querySelectorAll(".cat-cell").forEach(function(b){b.addEventListener("click",function(){
 document.querySelectorAll(".cat-cell").forEach(function(x){x.classList.remove("on");});b.classList.add("on");
-c1.value=b.getAttribute("data-c1");refreshCat2(false);c2.value=b.getAttribute("data-c2");renderCat2Chips();});});
+c1.value=b.getAttribute("data-c1");refreshCat2(false);c2.value=b.getAttribute("data-c2");renderCat2Chips();markCatCells();});});
 """ + COMBO_JS + """
 makeCombo("cat1","cat1List",Object.keys(CATMAP).map(function(k){return [k,0];}),function(v){refreshCat2(true);});
 
@@ -5861,6 +5872,7 @@ if(merchBox){merchBox.addEventListener("click",function(ev){var t=ev.target;if(t
 var tagsInput=document.getElementById("tags"),tagsBox=document.getElementById("tagsChips");
 if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.classList&&t.classList.contains("chip")){var v=t.getAttribute("data-v");var cur=tagsInput.value.split(/\\s+/).filter(Boolean);if(cur.indexOf(v)===-1){cur.push(v);tagsInput.value=cur.join(" ");syncFieldBtn("标签",tagsInput.value);}}});}
 </script>""")
+        cat_js = cat_js.replace("__IS_EDIT__", "true" if r.get("uuid") else "false")
         # 大类 chips（服务端直接渲染）
         chips1 = "".join(f'<button type="button" class="chip" data-v="{esc(c)}">{esc(c)}</button>' for c in cats1)
         from collections import Counter as _Counter
@@ -5879,17 +5891,18 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             return [(k, 0) for k in _out]
         _top = _quick("支出", 15)
         _top_inc = _quick("收入", 16)
+        _on = lambda c1, c2: " on" if (c1, c2) == (r.get("cat1", ""), r.get("cat2", "")) else ""
         cat_grid_loan = '<div class="chips" id="catGridLoan" style="display:none">' + "".join(
-            f'<button type="button" class="chip cat-cell" data-c1="" data-c2="{esc(c)}">{esc(c)}</button>'
+            f'<button type="button" class="chip cat-cell{_on("", c)}" data-c1="" data-c2="{esc(c)}">{esc(c)}</button>'
             for c in ("借入","借出","还款","收款")) + '</div>'
         cat_grid_tran = '<div class="chips" id="catGridTran" style="display:none">' + "".join(
-            f'<button type="button" class="chip cat-cell" data-c1="" data-c2="{esc(c)}">{esc(c)}</button>'
+            f'<button type="button" class="chip cat-cell{_on("", c)}" data-c1="" data-c2="{esc(c)}">{esc(c)}</button>'
             for c in CONFIG.get("categories", {}).get("transfer", ["转账"])) + '</div>'
         cat_grid_inc = '<div class="chips" id="catGridInc" style="display:none">' + "".join(
-            f'<button type="button" class="chip cat-cell" data-c1="{esc(c1)}" data-c2="{esc(c2)}">{esc(c2)}</button>'
+            f'<button type="button" class="chip cat-cell{_on(c1, c2)}" data-c1="{esc(c1)}" data-c2="{esc(c2)}">{esc(c2)}</button>'
             for (c1, c2), _ in _top_inc) + '</div>'
         cat_grid = '<div class="chips" id="catGridExp">' + "".join(
-            f'<button type="button" class="chip cat-cell" data-c1="{esc(c1)}" data-c2="{esc(c2)}">{esc(c2)}</button>'
+            f'<button type="button" class="chip cat-cell{_on(c1, c2)}" data-c1="{esc(c1)}" data-c2="{esc(c2)}">{esc(c2)}</button>'
             for (c1, c2), _ in _top) + '<button type="button" class="chip cat-cell" id="catAllBtn">全部</button></div>'
         # 常用商家 chips（前 12 个，点选填入）
         merch_chips = "".join(f'<button type="button" class="chip" data-v="{esc(m)}">{esc(m)}</button>'
@@ -5972,7 +5985,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                     for t in ("借入","借出","还款","收款")) + '</div>'
                 '<select name="type" id="typeSel" style="display:none">' + topts + '</select></div>'
                 f'<div style="display:none"><label>日期时间</label><input type="datetime-local" id="tsInput" name="ts" value="{esc(ts)}" required></div>'
-                '<div class="full amount-field" style="display:flex;align-items:center;gap:10px"><button type="button" id="catPickBtn" class="chip" style="flex:0 0 auto">选择类别</button><div class="amount-wrap" style="flex:1"><span class="yen">¥</span>'
+                f'<div class="full amount-field" style="display:flex;align-items:center;gap:10px"><button type="button" id="catPickBtn" class="chip{" on" if r.get("cat2") else ""}" style="flex:0 0 auto">{esc(r.get("cat2") or "选择类别")}</button><div class="amount-wrap" style="flex:1"><span class="yen">¥</span>'
                 f'<input type="number" step="0.01" inputmode="decimal" name="amount" value="{esc(r.get("amount", ""))}" placeholder="0.00" required></div></div>'
                 '<div class="full" id="interestWrap" style="display:none;align-items:center;gap:10px"><button type="button" id="interestModeBtn" class="chip" style="flex:0 0 auto;color:var(--ink)">利息</button>'
                 f'<input type="number" step="0.01" inputmode="decimal" name="interest" placeholder="利息" value="{esc(r.get("interest", "") if r.get("interest") is not None else "")}" style="display:none;flex:1"></div>'
@@ -6052,10 +6065,10 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                     f'<span>{k}</span><span class="muted">{esc(v)}</span></div>' for k, v in rows if v) + '</div>'
                 + _render_attachments(r.get("attachments", []), detail=True)
                 + f'<div class="form-actions" style="display:flex;gap:8px">'
-                f'<a class="btn btn-danger" style="flex:1;text-align:center" href="/delete?id={uid}">删除</a>'
-                f'<a class="btn btn-ghost" style="flex:1;text-align:center" href="/add?refund_of={uid}&ledger={quote(r["ledger"])}">退款</a>'
+                f'<a class="btn btn-danger btn-sm" style="flex:1" href="/delete?id={uid}">删除</a>'
+                f'<a class="btn btn-ghost btn-sm" style="flex:1" href="/add?refund_of={uid}&ledger={quote(r["ledger"])}">退款</a>'
                 f'<a class="btn" style="flex:1;text-align:center" href="/edit?id={uid}">编辑</a>'
-                f'<a class="btn btn-ghost" style="flex:1;text-align:center" href="javascript:history.back()">返回</a></div>')
+                f'<a class="btn btn-ghost btn-sm" style="flex:1" href="javascript:history.back()">返回</a></div>')
         self._send(page(r["type"], r["ledger"], body, tab="month"))
 
     def _edit_form(self, recs, get):
@@ -6076,12 +6089,12 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 + att
                 + '<div class="form-row"><label>新增附件</label>'
                 '<input type="file" name="attach" multiple accept="image/*,.pdf"></div>'
-                '<div class="form-actions"><button type="submit">保存修改</button></div></form>'
-                '<div class="form-actions" style="display:flex;gap:8px">'
-                f'<a class="btn btn-danger" style="flex:1;text-align:center" '
+                '<div class="form-actions"><button type="submit">保存修改</button>'
+                '<div style="display:flex;gap:8px;margin-top:8px">'
+                f'<a class="btn btn-danger btn-sm" style="flex:1;text-align:center" '
                 f'href="/delete?id={esc(uid)}">删除这笔</a>'
-                f'<a class="btn btn-ghost" style="flex:1;text-align:center" '
-                f'href="/record?id={esc(uid)}">返回详情</a></div>')
+                f'<a class="btn btn-ghost btn-sm" style="flex:1;text-align:center" '
+                f'href="/record?id={esc(uid)}">返回详情</a></div></div></form>')
         self._send(page("改一笔", "", body, tab="add",
                         ledger_html=ledger_select(recs, r["ledger"], attrs=' form="editForm"')))
 
@@ -6111,7 +6124,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 f'<form method="post" action="/delete">'
                 f'<input type="hidden" name="id" value="{esc(uid)}">'
                 '<div class="form-actions" style="display:flex;gap:8px">'
-                f'<a class="btn btn-ghost" style="flex:1;text-align:center" '
+                f'<a class="btn btn-ghost btn-sm" style="flex:1" '
                 f'href="/record?id={esc(uid)}">取消</a>'
                 '<button type="submit" class="danger" style="flex:1">确认删除</button>'
                 '</div></form>')
@@ -6288,7 +6301,9 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             except Exception as _ex:
                 self._redirect("/settings/sync?err=" + quote("导入失败：" + str(_ex)))
             return
-        form = self._read_form()
+        # /add /edit 是 multipart（带附件），表单体只能读一次：
+        # 这里先读掉的话后面 _read_multipart 读不到数据会挂住，保存不了。
+        form = {} if u.path in ("/add", "/edit") else self._read_form()
         get = lambda k, d="": form.get(k, [d])[0]
         if u.path == "/delete":
             self._delete_post(recs, get)
@@ -6707,7 +6722,10 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 "tags": [], "note": f"{rec['type']}利息", "member": rec["member"],
                 "reimburse": 0, "refund_of": None, "source": "manual",
                 "updated_at": now_str(), "deleted": False})
-        self._redirect(f"/month?ledger={quote(rec['ledger'])}&ym={rec['ts'][:7]}")
+        if u.path == "/edit":
+            self._redirect(f"/record?id={quote(rec['uuid'])}")
+        else:
+            self._redirect(f"/month?ledger={quote(rec['ledger'])}&ym={rec['ts'][:7]}")
 
 
 def main():
