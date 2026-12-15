@@ -2783,6 +2783,10 @@ html[data-theme="blue"]{--primary:#2563eb;--primary-dark:#1d4ed8;--orange:#2563e
   --grad:linear-gradient(135deg,#3b82f6,#1e40af);--bg:#f2f5fb;--shadow-glow:rgba(37,99,235,.45);--tab-active-bg:rgba(37,99,235,.1)}
 html[data-theme="purple"]{--primary:#7c3aed;--primary-dark:#6d28d9;--orange:#7c3aed;
   --grad:linear-gradient(135deg,#a855f7,#6d28d9);--bg:#f6f3fc;--shadow-glow:rgba(124,58,237,.45);--tab-active-bg:rgba(124,58,237,.1)}
+html[data-theme="morandi"]{--primary:#8b9a8f;--primary-dark:#6e7d73;--orange:#a68b7a;
+  --grad:linear-gradient(135deg,#b8c5bc,#8b9a8f);--bg:#f5f2ef;--card:#faf8f6;--ink:#4a4a4a;
+  --muted:#8a8a8a;--line:#e5e0db;--shadow:0 1px 3px rgba(120,110,100,.08),0 2px 8px rgba(120,110,100,.06);
+  --shadow-glow:rgba(139,154,143,.35);--tab-active-bg:rgba(139,154,143,.12)}
 html[data-theme="dark"]{--primary:#fb923c;--primary-dark:#f97316;--orange:#fb923c;
   --grad:linear-gradient(135deg,#ea580c,#9a3412);--bg:#111418;--card:#1c2128;--ink:#e5e7eb;
   --muted:#9ca3af;--line:#2b323c;--shadow:0 1px 2px rgba(0,0,0,.4),0 2px 8px rgba(0,0,0,.35);--shadow-glow:rgba(251,146,60,.3);--tab-active-bg:rgba(251,146,60,.15)}
@@ -5023,7 +5027,7 @@ function toggleCardSort(){
                 + row("about", "关于", "版本与数据说明", "#475569", "关") \
                 + '</div></div></div>' \
                 + """<script>
-var _tn={orange:"橙红",green:"清新绿",blue:"深海蓝",purple:"紫色",dark:"深色"};
+var _tn={orange:"橙红",green:"清新绿",blue:"深海蓝",purple:"紫色",morandi:"莫兰迪",dark:"深色"};
 var _ct=document.getElementById("curThemeName");
 if(_ct)_ct.textContent=_tn[document.documentElement.dataset.theme||"orange"]||"";
 var _hm={"sec-theme":"theme","sec-ledgers":"ledgers","sec-accounts":"accounts","sec-cats":"cats",
@@ -5044,6 +5048,7 @@ if(_hm[_h])location.replace("/settings/"+_hm[_h]);
                       ("green", "清新绿", "linear-gradient(135deg,#22c55e,#0d9488)"),
                       ("blue", "深海蓝", "linear-gradient(135deg,#3b82f6,#1e40af)"),
                       ("purple", "紫色", "linear-gradient(135deg,#a855f7,#6d28d9)"),
+                      ("morandi", "莫兰迪", "linear-gradient(135deg,#b8c5bc,#8b9a8f)"),
                       ("dark", "深色", "linear-gradient(135deg,#374151,#111418)")]
             body = head + '<div class="grp-title">主题颜色</div><div class="list-card">' + "".join(
                 f'<button type="button" class="app-row theme-pick" data-theme="{t}">'
