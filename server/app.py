@@ -4135,7 +4135,8 @@ class Handler(BaseHTTPRequestHandler):
                     if _a:
                         _bal[_a] = _bal.get(_a, 0.0) - _amt
         _ignore = set(CONFIG.get("ignore_balance", []))
-        _pos = sorted(((a, v) for a, v in _bal.items() if v > 0 and a not in _ignore),
+        # 只显示有金额的账户：阈值与 money() 一致（<0.005 显示 0.00，视为无余额），滤掉浮点误差账户
+        _pos = sorted(((a, v) for a, v in _bal.items() if v > 0.005 and a not in _ignore),
                       key=lambda kv: -kv[1])
         _show = _pos[:8]
         if _show:
@@ -6273,6 +6274,12 @@ if(merchBox){merchBox.addEventListener("click",function(ev){var t=ev.target;if(t
 // 标签 chips：点一下追加一个标签（已有的不再重复加）
 var tagsInput=document.getElementById("tags"),tagsBox=document.getElementById("tagsChips");
 if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.classList&&t.classList.contains("chip")){var v=t.getAttribute("data-v");var cur=tagsInput.value.split(/\\s+/).filter(Boolean);if(cur.indexOf(v)===-1){cur.push(v);tagsInput.value=cur.join(" ");syncFieldBtn("标签",tagsInput.value);}}});}
+// 手机端（<768px）：输入聚焦时隐藏保存条，失焦恢复；电脑/平板保存条常驻
+var _fab=document.querySelector('.form-actions');
+if(_fab&&window.matchMedia&&window.matchMedia('(max-width:767px)').matches){
+document.querySelectorAll('input,textarea,select').forEach(function(el){
+el.addEventListener('focus',function(){_fab.style.display='none';});
+el.addEventListener('blur',function(){_fab.style.display='';});});}
 </script>""")
         cat_js = cat_js.replace("__IS_EDIT__", "true" if r.get("uuid") else "false")
         # 大类 chips（服务端直接渲染）
