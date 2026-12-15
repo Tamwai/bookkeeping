@@ -4306,6 +4306,11 @@ class Handler(BaseHTTPRequestHandler):
 
         body += cat_toggle_js
 
+        self._send(page("统计", "", body, tab="stats",
+                        ledger_html=ledger_topbar("/stats", recs, ledger,
+                                                  keep={"ym": ym, "cat1": _cat1_filter, "cat2": _cat2_filter},
+                                                  allow_all=True)))
+
     def _search(self, recs, get):
         q = get("q", "")
         ledger = get("ledger", "") or ALL_LEDGERS
@@ -6528,6 +6533,7 @@ el.addEventListener('blur',function(){_fab.style.display='';});});}
                 f'<a class="btn btn-danger btn-sm" style="flex:1" href="/delete?id={uid}">删除</a>'
                 + (f'<a class="btn btn-ghost btn-sm" style="flex:1" href="/add?refund_of={uid}&ledger={quote(r["ledger"])}">退款</a>' if r["type"] == "支出" and not is_refund(r) else '')
                 + f'<a class="btn" style="flex:1;text-align:center" href="/edit?id={uid}">编辑</a>'
+                + f'<a class="btn btn-ghost btn-sm" style="flex:1" href="/add?type={quote(r["type"])}&amount={quote(str(r["amount"]))}&cat1={quote(r.get("cat1",""))}&cat2={quote(r.get("cat2",""))}&account={quote(r.get("account",""))}&account2={quote(r.get("account2","") or "")}&member={quote(r.get("member",""))}&merchant={quote(r.get("merchant",""))}&tags={quote(" ".join(r.get("tags") or []))}&note={quote(r.get("note",""))}&ledger={quote(r["ledger"])}">复制</a>'
                 f'<a class="btn btn-ghost btn-sm" style="flex:1" href="javascript:history.back()">返回</a></div>')
         self._send(page(r["type"], r["ledger"], body, tab="month"))
 
