@@ -2628,8 +2628,8 @@ a.small:hover { text-decoration: underline; }
 .type-row label { margin: 0; font-weight: 500; }
 .check-row { display: flex; align-items: center; gap: 8px; margin-top: 14px; font-weight: 500; }
 .check-row input { width: auto; margin: 0; }
-.form-actions { position: sticky; bottom: 76px; z-index:5; background: var(--card); border: 1px solid var(--line);
-       border-radius: var(--radius); padding: 12px 16px; box-shadow: var(--shadow); margin-top: 16px; }
+.form-actions { position: static; z-index:auto; background: var(--card); border: 1px solid var(--line);
+       border-radius: var(--radius); padding: 12px 16px; box-shadow: var(--shadow); margin: 16px 0 24px; }
 .form-actions button { width: 100%; padding: 13px; font-size: 17px; }
 /* 统计：摘要卡 + 条形（月卡：月份 + 流入/流出 + 余额） */
 .month-card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
@@ -2736,7 +2736,6 @@ a.small:hover { text-decoration: underline; }
   .grid2 { grid-template-columns: 1fr; }
   .stat-cards { grid-template-columns: 1fr; }
   .hide-m { display: none; }
-  .form-actions { bottom: 76px; }
   .month-card .bal { text-align: left; }
   .rec-table { display: none; }
   .rec-cards { display: block; }
@@ -2885,7 +2884,7 @@ label{margin-top:12px}
 table{border-radius:16px}
 .empty{background:var(--card);border:1px dashed var(--line);border-radius:18px;padding:34px 16px;
   text-align:center;color:var(--muted);margin:14px 0;font-size:15px}
-.form-actions{border-radius:18px;bottom:84px}
+.form-actions{border-radius:18px}
 .tabbar{box-shadow:0 -4px 18px rgba(16,24,40,.08)}
 .sheet-box{border-radius:20px 20px 0 0;padding:14px 14px calc(16px + env(safe-area-inset-bottom))}
 .combo-item{padding:13px 10px;border-bottom:1px solid var(--line)}
@@ -6316,16 +6315,7 @@ if(merchBox){merchBox.addEventListener("click",function(ev){var t=ev.target;if(t
 // 标签 chips：点一下追加一个标签（已有的不再重复加）
 var tagsInput=document.getElementById("tags"),tagsBox=document.getElementById("tagsChips");
 if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.classList&&t.classList.contains("chip")){var v=t.getAttribute("data-v");var cur=tagsInput.value.split(/\\s+/).filter(Boolean);if(cur.indexOf(v)===-1){cur.push(v);tagsInput.value=cur.join(" ");syncFieldBtn("标签",tagsInput.value);}}});}
-// 手机端：小屏（<768px）或触摸屏设备，输入聚焦时隐藏保存条，失焦恢复；电脑/大屏保存条常驻
-// 注意：本脚本在 .form-actions 元素之前执行，必须等 DOM 加载完再绑定
-var _isTouch = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0) || (navigator.msMaxTouchPoints > 0) || (window.matchMedia && window.matchMedia('(max-width:767px)').matches);
-function _bindFabHide(){
-var _fab=document.querySelector('.form-actions');
-if(!_fab || !_isTouch) return;
-document.querySelectorAll('input,textarea,select').forEach(function(el){
-el.addEventListener('focus',function(){_fab.style.display='none';});
-el.addEventListener('blur',function(){_fab.style.display='';});});}
-if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',_bindFabHide);}else{_bindFabHide();}
+// 保存条已改为静态排在表单末尾（不悬浮、不吸底），聚焦时无需隐藏
 </script>""")
         cat_js = cat_js.replace("__IS_EDIT__", "true" if r.get("uuid") else "false")
         # 大类 chips（服务端直接渲染）
