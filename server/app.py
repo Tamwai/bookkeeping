@@ -4454,15 +4454,21 @@ class Handler(BaseHTTPRequestHandler):
             # 年费排序档位（主人定的顺序）：
             #   0 还没达标（仍有年费没达标）
             #   1 未获取到（没设年费规则）
-            #   2 已还完（年费无条件免/不免，或积分无法判断）
-            #   3 已达标（年费达标没什么可提醒，放最后）
+            #   2 已还完（年费不免，或积分无法判断）
+            #   3 已达标（刷次/金额已达标）
+            #   4 有效期内免（卡在有效期内免）
+            #   5 无条件免（免费类放最后）
             _fm = rule.get("mode", "")
             if mode == "count" and need:
                 c["fee_bucket"], c["fee_remain_n"] = (3, 0) if n >= need else (0, int(need) - n)
             elif mode == "amount" and need:
                 _fee_gap_amt = float(need) - spent_amt
                 c["fee_bucket"], c["fee_remain_n"] = (3, 0) if spent_amt >= need else (0, _fee_gap_amt)
-            elif mode in ("free", "none", "points", "valid"):
+            elif mode == "valid":
+                c["fee_bucket"], c["fee_remain_n"] = (4, 0)
+            elif mode == "free":
+                c["fee_bucket"], c["fee_remain_n"] = (5, 0)
+            elif mode in ("none", "points"):
                 c["fee_bucket"], c["fee_remain_n"] = (2, 0)
             elif not mode:
                 c["fee_bucket"], c["fee_remain_n"] = (1, 0)
@@ -4565,7 +4571,7 @@ class Handler(BaseHTTPRequestHandler):
         # 按还款日模式：分组 data-grp（待还>未出账>已还清），组内按 data-due 升序，
         # 同日期按 data-remain 从大到小，再按卡名（与后端 sort_key 同口径）。
         # 按年费模式（主人定的顺序）：data-fee-bucket 档位
-        #   0 还没达标 > 1 未获取到(没设年费规则) > 2 已还完(无条件免/不免/积分) > 3 已达标(放最后)，再按：
+        #   0 还没达标 > 1 未获取到(没设年费规则) > 2 已还完(不免/积分) > 3 已达标 > 4 有效期内免 > 5 无条件免(最后)，再按：
         #   ① 月份靠近（data-fee-months 升序）；② 剩余笔数/金额大（data-fee-remain 降序）；
         #   ③ 还款到期近（data-due 升序）；④ 还差金额大（data-remain 降序）；⑤ 卡名。
         sort_js = """<script>
