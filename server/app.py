@@ -5880,8 +5880,15 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
         }
         _defaults = {}
         for _t in TYPES:
-            _l = max((x for x in recs if x["type"] == _t), key=lambda x: x["ts"], default=None)
+            _recs = [x for x in recs if x["type"] == _t]
+            _l = max(_recs, key=lambda x: x["ts"], default=None)
             if _l: _defaults[_t] = [_l.get("cat1",""), _l.get("cat2",""), _l.get("account",""), _l.get("account2","") or ""]
+            # 最后一笔没填类别时，类别默认回退到最近一笔有类别的记录
+            if _l and not _l.get("cat2"):
+                _lc = max((x for x in _recs if x.get("cat2")), key=lambda x: x["ts"], default=None)
+                if _lc:
+                    _defaults[_t][0] = _lc.get("cat1", "")
+                    _defaults[_t][1] = _lc.get("cat2", "")
         cat_js = ('<script>var CATDEFAULTS=' + json.dumps(_defaults, ensure_ascii=False) + ';var YSACCTS=' + json.dumps(sorted(a for a, g in CONFIG.get('account_groups', {}).items() if g == '应收应付'), ensure_ascii=False) + ';var INCCATS=' + json.dumps(CONFIG.get('categories',{}).get('income',[]), ensure_ascii=False) + ';var TRANCATS=' + json.dumps(CONFIG.get('categories',{}).get('transfer',['账户互转']), ensure_ascii=False) + ';var LOANCATS=' + json.dumps(CONFIG.get('categories',{}).get('loan',['借入','借出','还款','收款']), ensure_ascii=False) + ';var CATMAP=' + json.dumps(cat_map, ensure_ascii=False) +
                   ';var ALLCATS2=' + json.dumps(cats2, ensure_ascii=False) +
                   ';var MERCHANTS=' + json.dumps(merchants, ensure_ascii=False) +
@@ -5965,7 +5972,9 @@ if(rb){rb.textContent=t.textContent;rb.classList.toggle("on",v!=="0");}});
 var ase=document.getElementById("acctSearch");if(ase)ase.addEventListener("input",function(){document.querySelectorAll("#acctAllList .chip").forEach(function(b){var v=b.getAttribute("data-v")||"";b.style.display=(v.indexOf(ase.value)!==-1)?"":"none";});});
 var asc=document.getElementById("acctSheetClose");if(asc)asc.addEventListener("click",function(){document.getElementById("acctSheet").style.display="none";});
 var asheet=document.getElementById("acctSheet");if(asheet)asheet.addEventListener("click",function(e){if(e.target===asheet)asheet.style.display="none";});
-document.querySelectorAll("input,textarea,select").forEach(function(el){el.addEventListener("focus",function(){setTimeout(function(){el.scrollIntoView({block:"center",behavior:"smooth"});},300);var fa=document.querySelector(".form-actions");if(fa)fa.style.display="none";});el.addEventListener("blur",function(){var fa=document.querySelector(".form-actions");if(fa)fa.style.display="";});});
+document.querySelectorAll("input,textarea,select").forEach(function(el){el.addEventListener("focus",function(){setTimeout(function(){var _r=el.getBoundingClientRect();if(_r.top<0||_r.bottom>window.innerHeight)el.scrollIntoView({block:"center",behavior:"smooth"});},300);var fa=document.querySelector(".form-actions");if(fa)fa.style.display="none";});el.addEventListener("blur",function(){var fa=document.querySelector(".form-actions");if(fa)fa.style.display="";});});
+// 提交防丢：新增支出/收入若类别为空（误触保存条或没点中胶囊），自动回填该类型默认类别，避免静默丢类别
+(function(){var _f=document.getElementById("addForm");if(!_f)return;_f.addEventListener("submit",function(){var _t=document.getElementById("typeSel").value;if((_t==="支出"||_t==="收入")&&!document.getElementById("cat2").value){var _d=CATDEFAULTS[_t]||[];if(_d[1]){document.getElementById("cat1").value=_d[0]||"";document.getElementById("cat2").value=_d[1];}}});})();
 var imb=document.getElementById("interestModeBtn");var _intShown=false;if(imb)imb.addEventListener("click",function(){var w=document.getElementById("interestWrap");var inp=w.querySelector("input[name=interest]");if(!_intShown){_intShown=true;inp.style.display="";imb.textContent="金额不含利息";return;}var h=document.getElementById("interestIncluded");h.value=(h.value==="1")?"0":"1";imb.textContent=(h.value==="1")?"金额含利息":"金额不含利息";});
 var _pb=document.getElementById("catPickBtn");if(_pb&&document.getElementById("cat2").value)_pb.textContent=document.getElementById("cat2").value;
 document.querySelectorAll(".cat-cell[data-c2]").forEach(function(b){b.addEventListener("click",function(){if(_pb)_pb.textContent=b.getAttribute("data-c2");});});
@@ -5993,6 +6002,7 @@ var loanTabs=document.getElementById("loanTabs");
 var catByType={};
 var IS_EDIT=__IS_EDIT__;
 if(IS_EDIT){catByType[document.getElementById("typeSel").value]=[document.getElementById("cat1").value,document.getElementById("cat2").value,document.getElementById("account").value,document.getElementById("account2").value];}
+function focusAmount(){var a=document.querySelector('input[name=amount]');if(a){a.focus();}}
 function setType(t){var prev=document.getElementById("typeSel").value;
 catByType[prev]=[document.getElementById("cat1").value,document.getElementById("cat2").value,document.getElementById("account").value,document.getElementById("account2").value];
 document.getElementById("typeSel").value=t;
@@ -6005,7 +6015,7 @@ var iw=document.getElementById("interestWrap");if(iw)iw.style.display=(["借入"
 
 var aw=document.getElementById("acct2Wrap");var al=document.getElementById("acctLabel");if(al)al.textContent=(t==="收入")?"到账账户":(t==="支出")?"付款账户":(t==="转账"||t==="借出"||t==="还款")?"转出账户":"转入账户";var al2=document.querySelector("#acct2Wrap label");if(al2)al2.textContent=(t==="借入"||t==="收款")?"转出账户":"转入账户";if(aw)aw.style.display="none";
 var e=document.getElementById("catGridExp"),i=document.getElementById("catGridInc");
-if(e&&i){e.style.display=(t==="支出")?"flex":"none";i.style.display=(t==="收入")?"flex":"none";var cab2=document.getElementById("catAllBtn");if(cab2)cab2.style.display=(t==="支出"||t==="收入")?"":"none";var tr=document.getElementById("catGridTran");if(tr)tr.style.display=(t==="转账")?"flex":"none";var lo=document.getElementById("catGridLoan");if(lo)lo.style.display=(["借入","借出","还款","收款"].indexOf(t)!==-1)?"flex":"none";}}
+if(e&&i){e.style.display=(t==="支出")?"flex":"none";i.style.display=(t==="收入")?"flex":"none";var cab2=document.getElementById("catAllBtn");if(cab2)cab2.style.display=(t==="支出"||t==="收入")?"":"none";var tr=document.getElementById("catGridTran");if(tr)tr.style.display=(t==="转账")?"flex":"none";var lo=document.getElementById("catGridLoan");if(lo)lo.style.display=(["借入","借出","还款","收款"].indexOf(t)!==-1)?"flex":"none";}focusAmount();}
 document.querySelectorAll(".type-tab:not(.loan-tab):not(.field-tab)").forEach(function(b){b.addEventListener("click",function(){
 document.querySelectorAll(".type-tab:not(.loan-tab):not(.field-tab)").forEach(function(x){x.classList.remove("on");});b.classList.add("on");
 var t=b.getAttribute("data-t");
@@ -6014,7 +6024,7 @@ else{loanTabs.style.display="none";setType(t);}});});
 document.querySelectorAll(".loan-tab").forEach(function(b){b.addEventListener("click",function(){
 document.querySelectorAll(".loan-tab").forEach(function(x){x.classList.remove("on");});b.classList.add("on");setType(b.getAttribute("data-t"));});});
 if(["借入","借出","还款","收款"].indexOf(document.getElementById("typeSel").value)!==-1)loanTabs.style.display="flex";
-setType(document.getElementById("typeSel").value);
+setType(document.getElementById("typeSel").value);setTimeout(focusAmount,200);
 function markCatCells(){document.querySelectorAll(".cat-cell[data-c2]").forEach(function(b){b.classList.toggle("on",b.getAttribute("data-c2")===document.getElementById("cat2").value&&(b.getAttribute("data-c1")||"")===(document.getElementById("cat1").value||""));});}
 markCatCells();
 document.querySelectorAll(".cat-cell").forEach(function(b){b.addEventListener("click",function(){
@@ -6178,6 +6188,12 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
         _last = max((x for x in recs if x["type"] == "支出"), key=lambda x: x["ts"], default=None)
         if _last:
             pre = {"cat1": _last.get("cat1", ""), "cat2": _last.get("cat2", ""), "account": _last.get("account", ""), "member": _last.get("member", DEFAULT_MEMBER), "merchant": _last.get("merchant", "")}
+            # 上一笔没填类别时，类别预填回退到最近一笔有类别的支出，避免"选择类别"与空类别传染
+            if not pre["cat2"]:
+                _lc = max((x for x in recs if x["type"] == "支出" and x.get("cat2")), key=lambda x: x["ts"], default=None)
+                if _lc:
+                    pre["cat1"] = _lc.get("cat1", "")
+                    pre["cat2"] = _lc.get("cat2", "")
         _rf = get("refund_of", "")
         _is_refund = False
         if _rf:
