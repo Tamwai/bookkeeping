@@ -2676,6 +2676,10 @@ a.small:hover { text-decoration: underline; }
 .chip.on { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
 .acct-group { margin-top: 10px; }
 .acct-group-name { font-size: 13px; color: var(--muted); font-weight: 600; margin: 2px 0; }
+.cat-grp { margin-top: 10px; }
+.cat-grp-head { width: 100%; display: flex; justify-content: space-between; align-items: center; background: none; border: none; padding: 8px 4px; font-size: 14px; font-weight: 600; color: var(--ink); cursor: pointer; text-align: left; }
+.cat-grp-chev { color: var(--muted); font-size: 12px; }
+.cat-grp-body.chips { margin-top: 2px; }
 /* 可搜索下拉（商家、账户）：输入过滤，点选填入，也能自由输入新值 */
 .combo { position: relative; }
 .combo-list { position: absolute; left: 0; right: 0; top: 100%; z-index: 30; background: #fff;
@@ -6029,11 +6033,14 @@ sheet.innerHTML="<div style='position:absolute;left:0;right:0;bottom:0;max-heigh
 +"<div id='catTree'></div><div style='display:flex;justify-content:space-between;padding:10px 0'><a class='btn' href='/settings/cats'>＋ 添加类别</a><a class='btn' href='/settings/cats'>管理</a></div></div>";
 document.body.appendChild(sheet);
 function renderTree(q){var t=document.getElementById("typeSel").value;var box=document.getElementById("catTree");var html="";
-if(t==="收入"){INCCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+="<div class='combo-item' data-c1='' data-c2='"+c+"'>"+c+"</div>";});}
-else if(t==="支出"){Object.keys(CATMAP).forEach(function(k){html+="<details><summary class='combo-item' style='font-weight:700'>"+k+"</summary>";(CATMAP[k]||[]).forEach(function(c){if(!q||c.indexOf(q)!==-1)html+="<div class='combo-item' style='padding-left:28px' data-c1='"+k+"' data-c2='"+c+"'>"+c+"</div>";});html+="</details>";});}
-else if(t==="转账"){TRANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+="<div class='combo-item' data-c1='' data-c2='"+c+"'>"+c+"</div>";});}
-else{LOANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+="<div class='combo-item' data-c1='' data-c2='"+c+"'>"+c+"</div>";});}
+var curC1=document.getElementById("cat1").value;
+function chipHTML(k,c){return "<button type='button' class='chip cat-sheet-chip' data-c1='"+escHtml(k||"")+"' data-c2='"+escHtml(c)+"'>"+escHtml(c)+"</button>";}
+if(t==="支出"){Object.keys(CATMAP).forEach(function(k){var items=(CATMAP[k]||[]).filter(function(c){return !q||c.indexOf(q)!==-1||k.indexOf(q)!==-1;});if(q&&!items.length)return;var open=!q&&(k===curC1);html+="<div class='cat-grp'><button type='button' class='cat-grp-head"+(open?" open":"")+"' data-grp='"+escHtml(k)+"'>"+escHtml(k)+"<span class='cat-grp-chev'>"+(open?"▾":"▸")+"</span></button><div class='chips cat-grp-body'"+(open?"":" style='display:none'")+">"+items.map(function(c){return chipHTML(k,c);}).join("")+"</div></div>";});}
+else if(t==="收入"){INCCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
+else if(t==="转账"){TRANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
+else{LOANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
 box.innerHTML=html;
+box.querySelectorAll(".cat-grp-head").forEach(function(el){el.addEventListener("click",function(){var b=el.parentNode.querySelector(".cat-grp-body");var show=b.style.display==="none";b.style.display=show?"":"none";el.classList.toggle("open",show);el.querySelector(".cat-grp-chev").textContent=show?"▾":"▸";});});
 box.querySelectorAll("[data-c2]").forEach(function(el){el.addEventListener("click",function(){document.getElementById("cat1").value=el.getAttribute("data-c1");document.getElementById("cat2").value=el.getAttribute("data-c2");document.getElementById("catPickBtn").textContent=el.getAttribute("data-c2");
 if(["借入","借出","还款","收款"].indexOf(el.getAttribute("data-c2"))!==-1)setType(el.getAttribute("data-c2"));
 sheet.style.display="none";});});}
