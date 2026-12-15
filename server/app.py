@@ -2779,8 +2779,14 @@ label{font-size:13px;color:var(--muted)}
 /* ===== 主题配色（设置页切换，localStorage 记住） ===== */
 html[data-theme="green"]{--primary:#16a34a;--primary-dark:#15803d;--orange:#16a34a;
   --grad:linear-gradient(135deg,#22c55e,#0d9488);--bg:#f2f7f3;--shadow-glow:rgba(22,163,74,.45);--tab-active-bg:rgba(22,163,74,.1)}
+html[data-theme="soft-green"]{--primary:#55765c;--primary-dark:#43654a;--orange:#55765c;
+  --grad:linear-gradient(135deg,#55765c,#4a694f);--bg:#f2f7f3;--shadow-glow:rgba(85,118,92,.25);--tab-active-bg:rgba(85,118,92,.1)}
 html[data-theme="blue"]{--primary:#2563eb;--primary-dark:#1d4ed8;--orange:#2563eb;
   --grad:linear-gradient(135deg,#3b82f6,#1e40af);--bg:#f2f5fb;--shadow-glow:rgba(37,99,235,.45);--tab-active-bg:rgba(37,99,235,.1)}
+html[data-theme="soft-blue"]{--primary:#52749b;--primary-dark:#3e6085;--orange:#52749b;
+  --grad:linear-gradient(135deg,#52749b,#45688f);--bg:#f2f6fa;--shadow-glow:rgba(82,116,155,.25);--tab-active-bg:rgba(82,116,155,.1)}
+html[data-theme="soft-red"]{--primary:#a45760;--primary-dark:#87434b;--orange:#a45760;
+  --grad:linear-gradient(135deg,#a45760,#91464f);--bg:#fbf3f4;--shadow-glow:rgba(164,87,96,.25);--tab-active-bg:rgba(164,87,96,.1)}
 html[data-theme="purple"]{--primary:#7c3aed;--primary-dark:#6d28d9;--orange:#7c3aed;
   --grad:linear-gradient(135deg,#a855f7,#6d28d9);--bg:#f6f3fc;--shadow-glow:rgba(124,58,237,.45);--tab-active-bg:rgba(124,58,237,.1)}
 html[data-theme="morandi"]{--primary:#8b9a8f;--primary-dark:#6e7d73;--orange:#a68b7a;
@@ -5027,7 +5033,8 @@ function toggleCardSort(){
                 + row("about", "关于", "版本与数据说明", "#475569", "关") \
                 + '</div></div></div>' \
                 + """<script>
-var _tn={orange:"橙红",green:"清新绿",blue:"深海蓝",purple:"紫色",morandi:"莫兰迪",dark:"深色"};
+var _tn={orange:"橙红","soft-red":"柔和红",green:"清新绿","soft-green":"柔和绿",
+blue:"深海蓝","soft-blue":"柔和蓝",purple:"紫色",morandi:"莫兰迪",dark:"深色"};
 var _ct=document.getElementById("curThemeName");
 if(_ct)_ct.textContent=_tn[document.documentElement.dataset.theme||"orange"]||"";
 var _hm={"sec-theme":"theme","sec-ledgers":"ledgers","sec-accounts":"accounts","sec-cats":"cats",
@@ -5045,8 +5052,11 @@ if(_hm[_h])location.replace("/settings/"+_hm[_h]);
 
         if section == "theme":
             themes = [("orange", "橙红", "linear-gradient(135deg,#ff7a1a,#ff5722)"),
+                      ("soft-red", "柔和红", "linear-gradient(135deg,#a45760,#91464f)"),
                       ("green", "清新绿", "linear-gradient(135deg,#22c55e,#0d9488)"),
+                      ("soft-green", "柔和绿", "linear-gradient(135deg,#55765c,#4a694f)"),
                       ("blue", "深海蓝", "linear-gradient(135deg,#3b82f6,#1e40af)"),
+                      ("soft-blue", "柔和蓝", "linear-gradient(135deg,#52749b,#45688f)"),
                       ("purple", "紫色", "linear-gradient(135deg,#a855f7,#6d28d9)"),
                       ("morandi", "莫兰迪", "linear-gradient(135deg,#b8c5bc,#8b9a8f)"),
                       ("dark", "深色", "linear-gradient(135deg,#374151,#111418)")]
