@@ -6073,7 +6073,7 @@ if(rb){rb.textContent=t.textContent;rb.classList.toggle("on",v!=="0");}});
 var ase=document.getElementById("acctSearch");if(ase)ase.addEventListener("input",function(){document.querySelectorAll("#acctAllList .chip").forEach(function(b){var v=b.getAttribute("data-v")||"";b.style.display=(v.indexOf(ase.value)!==-1)?"":"none";});});
 var asc=document.getElementById("acctSheetClose");if(asc)asc.addEventListener("click",function(){document.getElementById("acctSheet").style.display="none";});
 var asheet=document.getElementById("acctSheet");if(asheet)asheet.addEventListener("click",function(e){if(e.target===asheet)asheet.style.display="none";});
-document.querySelectorAll("input,textarea,select").forEach(function(el){el.addEventListener("focus",function(){setTimeout(function(){var _r=el.getBoundingClientRect();if(_r.top<0||_r.bottom>window.innerHeight)el.scrollIntoView({block:"center",behavior:"smooth"});},300);var fa=document.querySelector(".form-actions");if(fa)fa.style.display="none";});el.addEventListener("blur",function(){var fa=document.querySelector(".form-actions");if(fa)fa.style.display="";});});
+document.querySelectorAll("input,textarea,select").forEach(function(el){el.addEventListener("focus",function(){setTimeout(function(){var _r=el.getBoundingClientRect();if(_r.top<0||_r.bottom>window.innerHeight)el.scrollIntoView({block:"center",behavior:"smooth"});},300);});});
 // 提交防丢：新增支出/收入若类别为空（误触保存条或没点中胶囊），自动回填该类型默认类别，避免静默丢类别
 (function(){var _f=document.getElementById("addForm");if(!_f)return;_f.addEventListener("submit",function(){var _t=document.getElementById("typeSel").value;if((_t==="支出"||_t==="收入")&&!document.getElementById("cat2").value){var _d=CATDEFAULTS[_t]||[];if(_d[1]){document.getElementById("cat1").value=_d[0]||"";document.getElementById("cat2").value=_d[1];}}});})();
 var imb=document.getElementById("interestModeBtn");var _intShown=false;if(imb)imb.addEventListener("click",function(){var w=document.getElementById("interestWrap");var inp=w.querySelector("input[name=interest]");if(!_intShown){_intShown=true;inp.style.display="";imb.textContent="金额不含利息";return;}var h=document.getElementById("interestIncluded");h.value=(h.value==="1")?"0":"1";imb.textContent=(h.value==="1")?"金额含利息":"金额不含利息";});
@@ -6273,7 +6273,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
 
                 '<div class="full"><div id="acctChips">' + acct_chips + '</div></div>'
                 '</div></div>'
-                '<details class="card" id="fieldMore" open><summary style="display:none"></summary><div class="grid2">'
+                '<details class="card" id="fieldMore" open style="display:none"><summary style="display:none"></summary><div class="grid2">'
                 f'<div id="fieldMerchant" style="display:none"><label>商家</label><div class="combo"><input id="merchant" name="merchant" value="{esc(r.get("merchant", ""))}" autocomplete="off" placeholder="输入搜以前的商家，或直接填新的"><div class="combo-list" id="merchantList"></div></div></div>'
                 f'<div id="fieldMember" style="display:none"><select name="member" style="display:none">{mopts}</select><div class="chips" id="memberChips"></div>'
                 '<div id="memberSheet" class="sheet" style="display:none"><div class="sheet-box"><div class="sheet-head"><button type="button" id="memberSheetClose">∨</button><b>选择使用人</b><input id="memberSearch" placeholder="搜索"><a class="btn" href="/settings/members">管理</a></div><div class="chips" id="memberAllList"></div></div></div></div>'
