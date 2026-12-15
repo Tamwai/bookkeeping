@@ -2676,10 +2676,10 @@ a.small:hover { text-decoration: underline; }
 .chip.on { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
 .acct-group { margin-top: 10px; }
 .acct-group-name { font-size: 13px; color: var(--muted); font-weight: 600; margin: 2px 0; }
-.cat-grp { margin-top: 10px; }
-.cat-grp-head { width: 100%; display: flex; justify-content: space-between; align-items: center; background: none; border: none; padding: 8px 4px; font-size: 14px; font-weight: 600; color: var(--ink); cursor: pointer; text-align: left; }
-.cat-grp-chev { color: var(--muted); font-size: 12px; }
-.cat-grp-body.chips { margin-top: 2px; }
+.cat-grp-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.cat-grp-tab { padding: 7px 13px; border: 1px solid var(--line); border-radius: 999px; background: #fff; font-size: 14px; font-weight: 600; color: var(--ink); cursor: pointer; }
+.cat-grp-tab.on { background: var(--primary); border-color: var(--primary); color: #fff; }
+.cat-grp-body.chips { margin-top: 10px; }
 /* 可搜索下拉（商家、账户）：输入过滤，点选填入，也能自由输入新值 */
 .combo { position: relative; }
 .combo-list { position: absolute; left: 0; right: 0; top: 100%; z-index: 30; background: #fff;
@@ -6035,12 +6035,15 @@ document.body.appendChild(sheet);
 function renderTree(q){var t=document.getElementById("typeSel").value;var box=document.getElementById("catTree");var html="";
 var curC1=document.getElementById("cat1").value;
 function chipHTML(k,c){return "<button type='button' class='chip cat-sheet-chip' data-c1='"+escHtml(k||"")+"' data-c2='"+escHtml(c)+"'>"+escHtml(c)+"</button>";}
-if(t==="支出"){Object.keys(CATMAP).forEach(function(k){var items=(CATMAP[k]||[]).filter(function(c){return !q||c.indexOf(q)!==-1||k.indexOf(q)!==-1;});if(q&&!items.length)return;var open=!q&&(k===curC1);html+="<div class='cat-grp'><button type='button' class='cat-grp-head"+(open?" open":"")+"' data-grp='"+escHtml(k)+"'>"+escHtml(k)+"<span class='cat-grp-chev'>"+(open?"▾":"▸")+"</span></button><div class='chips cat-grp-body'"+(open?"":" style='display:none'")+">"+items.map(function(c){return chipHTML(k,c);}).join("")+"</div></div>";});}
+if(t==="支出"){var grpKeys=Object.keys(CATMAP).filter(function(k){if(!q)return true;return (CATMAP[k]||[]).some(function(c){return c.indexOf(q)!==-1;})||k.indexOf(q)!==-1;});
+var openKey=q?null:curC1;
+html+="<div class='cat-grp-row'>"+grpKeys.map(function(k){var on=(k===openKey)||!!q;return "<button type='button' class='cat-grp-tab"+(on?" on":"")+"' data-grp='"+escHtml(k)+"'>"+escHtml(k)+"</button>";}).join("")+"</div>";
+html+="<div class='cat-grp-panels'>"+grpKeys.map(function(k){var items=CATMAP[k]||[];if(q)items=items.filter(function(c){return c.indexOf(q)!==-1||k.indexOf(q)!==-1;});var open=(k===openKey)||!!q;return "<div class='chips cat-grp-body' data-panel='"+escHtml(k)+"'"+(open?"":" style='display:none'")+">"+items.map(function(c){return chipHTML(k,c);}).join("")+"</div>";}).join("")+"</div>";}
 else if(t==="收入"){INCCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
 else if(t==="转账"){TRANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
 else{LOANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
 box.innerHTML=html;
-box.querySelectorAll(".cat-grp-head").forEach(function(el){el.addEventListener("click",function(){var b=el.parentNode.querySelector(".cat-grp-body");var show=b.style.display==="none";box.querySelectorAll(".cat-grp-head.open").forEach(function(o){if(o!==el){o.classList.remove("open");o.parentNode.querySelector(".cat-grp-body").style.display="none";o.querySelector(".cat-grp-chev").textContent="▸";}});b.style.display=show?"":"none";el.classList.toggle("open",show);el.querySelector(".cat-grp-chev").textContent=show?"▾":"▸";});});
+box.querySelectorAll(".cat-grp-tab").forEach(function(el){el.addEventListener("click",function(){var key=el.getAttribute("data-grp");var panel=box.querySelector("[data-panel='"+key+"']");if(document.getElementById("catSearch").value.trim())return;var show=panel.style.display==="none";box.querySelectorAll(".cat-grp-tab.on").forEach(function(o){if(o!==el){o.classList.remove("on");var p2=box.querySelector("[data-panel='"+o.getAttribute("data-grp")+"']");if(p2)p2.style.display="none";}});panel.style.display=show?"":"none";el.classList.toggle("on",show);});});
 box.querySelectorAll("[data-c2]").forEach(function(el){el.addEventListener("click",function(){document.getElementById("cat1").value=el.getAttribute("data-c1");document.getElementById("cat2").value=el.getAttribute("data-c2");document.getElementById("catPickBtn").textContent=el.getAttribute("data-c2");
 if(["借入","借出","还款","收款"].indexOf(el.getAttribute("data-c2"))!==-1)setType(el.getAttribute("data-c2"));
 sheet.style.display="none";});});}
