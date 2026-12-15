@@ -4861,11 +4861,10 @@ function toggleCardSort(){
         body = ('<div class="top-actions">'
                 f'<a class="btn btn-ghost btn-sm" href="/accounts">← 返回账户</a>'
                 f'<a class="btn btn-ghost btn-sm" href="/billing?account={quote(name)}">账单页</a>'
-                f'<a class="btn btn-ghost btn-sm" href="/settings/accounts?edit={quote(encode_entity("account", name, "", ""))}">账户设置</a></div>'
+                f'<a class="btn btn-ghost btn-sm" href="/settings/accounts?edit={quote(encode_entity("account", name, "", ""))}">账户设置</a>'
+                f'<a class="btn btn-sm" style="padding:4px 12px;min-height:30px;font-size:13px;white-space:nowrap" href="/add?account={quote(name)}">记一笔</a></div>'
                 + hero + cards)
-        _acct_add = (f'<a class="btn btn-sm" style="padding:4px 12px;min-height:30px;font-size:13px;'
-                     f'white-space:nowrap" href="/add?account={quote(name)}">记一笔</a>')
-        self._send(page(name, "", body, tab="accounts", title_extra=_acct_add))
+        self._send(page(name, "", body, tab="accounts"))
 
     # ---- 设置：隐藏账户 ----
     # ---- 设置（App 式二级页面：/settings 分组列表，/settings/<section> 子页）----
