@@ -4405,7 +4405,7 @@ class Handler(BaseHTTPRequestHandler):
             c["fee_eff"] = None  # 下一次年费到期 YYYY-MM，年费排序用
             mode = rule.get("mode", "")
             if not mode:
-                c["fee_bucket"], c["fee_remain_n"] = 2, 0
+                c["fee_bucket"], c["fee_remain_n"] = 1, 0
                 c["fee_months_left"] = None
                 continue
             em = fee_due_month(rule)
@@ -4451,21 +4451,21 @@ class Handler(BaseHTTPRequestHandler):
             c["fee_months_left"] = months_left
             # 年费排序档位（主人定的顺序）：
             #   0 还没达标（仍有年费没达标）
-            #   1 已达标（年费达标）
-            #   2 未获取到（没设年费规则）
-            #   3 已还完（年费无条件免/不免，或积分无法判断）
+            #   1 未获取到（没设年费规则）
+            #   2 已还完（年费无条件免/不免，或积分无法判断）
+            #   3 已达标（年费达标没什么可提醒，放最后）
             _fm = rule.get("mode", "")
             if mode == "count" and need:
-                c["fee_bucket"], c["fee_remain_n"] = (1, 0) if n >= need else (0, int(need) - n)
+                c["fee_bucket"], c["fee_remain_n"] = (3, 0) if n >= need else (0, int(need) - n)
             elif mode == "amount" and need:
                 _fee_gap_amt = float(need) - spent_amt
-                c["fee_bucket"], c["fee_remain_n"] = (1, 0) if spent_amt >= need else (0, _fee_gap_amt)
+                c["fee_bucket"], c["fee_remain_n"] = (3, 0) if spent_amt >= need else (0, _fee_gap_amt)
             elif mode in ("free", "none", "points"):
-                c["fee_bucket"], c["fee_remain_n"] = (3, 0)
+                c["fee_bucket"], c["fee_remain_n"] = (2, 0)
             elif not mode:
-                c["fee_bucket"], c["fee_remain_n"] = (2, 0)
+                c["fee_bucket"], c["fee_remain_n"] = (1, 0)
             else:
-                c["fee_bucket"], c["fee_remain_n"] = (2, 0)
+                c["fee_bucket"], c["fee_remain_n"] = (1, 0)
         def sort_key(c):
             if c["remain"] > 0:
                 grp = 0
@@ -4534,7 +4534,7 @@ class Handler(BaseHTTPRequestHandler):
             _fee_d = _fee_eff + "-01" if _fee_eff else ""
             rows += (f'<div class="cc-card" data-grp="{grp_of(c)}" '
                      f'data-due="{c["due"].isoformat() if c["due"] else ""}" '
-                     f'data-fee="{_fee_d}" data-fee-bucket="{c.get("fee_bucket", 2)}" '
+                     f'data-fee="{_fee_d}" data-fee-bucket="{c.get("fee_bucket", 1)}" '
                      f'data-fee-remain="{c.get("fee_remain_n", 0):.2f}" '
                      f'data-fee-months="{c.get("fee_months_left") if c.get("fee_months_left") is not None else ""}" '
                      f'data-remain="{c["remain"]:.2f}" '
@@ -4563,7 +4563,7 @@ class Handler(BaseHTTPRequestHandler):
         # 按还款日模式：分组 data-grp（待还>未出账>已还清），组内按 data-due 升序，
         # 同日期按 data-remain 从大到小，再按卡名（与后端 sort_key 同口径）。
         # 按年费模式（主人定的顺序）：data-fee-bucket 档位
-        #   0 还没达标 > 1 已达标 > 2 未获取到(没设年费规则) > 3 已还完(无条件免/不免/积分)，再按：
+        #   0 还没达标 > 1 未获取到(没设年费规则) > 2 已还完(无条件免/不免/积分) > 3 已达标(放最后)，再按：
         #   ① 月份靠近（data-fee-months 升序）；② 剩余笔数/金额大（data-fee-remain 降序）；
         #   ③ 还款到期近（data-due 升序）；④ 还差金额大（data-remain 降序）；⑤ 卡名。
         sort_js = """<script>
@@ -4572,7 +4572,7 @@ function _cardKey(c,mode){
   var remain=-(parseFloat(c.getAttribute("data-remain"))||0);
   var name=c.getAttribute("data-name")||"";
   if(mode==="fee"){
-    var bucket=parseInt(c.getAttribute("data-fee-bucket")||"2",10);
+    var bucket=parseInt(c.getAttribute("data-fee-bucket")||"1",10);
     var fm=c.getAttribute("data-fee-months");
     var months=(fm===""||fm==null)?999:parseInt(fm,10);
     var frem=-(parseFloat(c.getAttribute("data-fee-remain"))||0);
