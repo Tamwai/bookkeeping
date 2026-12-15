@@ -6970,7 +6970,11 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             "merchant": _g("merchant", ""),
             "tags": parse_tags(_g("tags", "")),
             "note": _g("note", ""),
-            "member": _g("member", DEFAULT_MEMBER),
+            # 成员胶囊只在收入/支出显示；新增转账/借贷时界面看不到成员，
+            # 不能把预填的上一笔成员偷偷带进去（编辑时保留原值，不破坏历史数据）
+            "member": (_g("member", DEFAULT_MEMBER)
+                       if u.path == "/edit" or _g("type", "支出") in ("收入", "支出")
+                       else ""),
             "reimburse": int(_g("reimburse", "0") or 0),
             "refund_of": _rf_of,
             "source": old.get("source", "manual") if old else "manual",
