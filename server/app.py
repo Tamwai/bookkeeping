@@ -2676,10 +2676,11 @@ a.small:hover { text-decoration: underline; }
 .chip.on { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
 .acct-group { margin-top: 10px; }
 .acct-group-name { font-size: 13px; color: var(--muted); font-weight: 600; margin: 2px 0; }
-.cat-grp-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.cat-grp-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; margin-top: 10px; }
 .cat-grp-tab { padding: 7px 13px; border: 1px solid var(--line); border-radius: 999px; background: #fff; font-size: 14px; font-weight: 600; color: var(--ink); cursor: pointer; }
 .cat-grp-tab.on { background: var(--primary); border-color: var(--primary); color: #fff; }
-.cat-grp-body.chips { margin-top: 10px; }
+.cat-grp-block { display: inline-flex; flex-direction: column; }
+.cat-grp-body.chips { margin-top: 6px; max-width: 100%; }
 /* 可搜索下拉（商家、账户）：输入过滤，点选填入，也能自由输入新值 */
 .combo { position: relative; }
 .combo-list { position: absolute; left: 0; right: 0; top: 100%; z-index: 30; background: #fff;
@@ -6037,8 +6038,7 @@ var curC1=document.getElementById("cat1").value;
 function chipHTML(k,c){return "<button type='button' class='chip cat-sheet-chip' data-c1='"+escHtml(k||"")+"' data-c2='"+escHtml(c)+"'>"+escHtml(c)+"</button>";}
 if(t==="支出"){var grpKeys=Object.keys(CATMAP).filter(function(k){if(!q)return true;return (CATMAP[k]||[]).some(function(c){return c.indexOf(q)!==-1;})||k.indexOf(q)!==-1;});
 var openKey=q?null:curC1;
-html+="<div class='cat-grp-row'>"+grpKeys.map(function(k){var on=(k===openKey)||!!q;return "<button type='button' class='cat-grp-tab"+(on?" on":"")+"' data-grp='"+escHtml(k)+"'>"+escHtml(k)+"</button>";}).join("")+"</div>";
-html+="<div class='cat-grp-panels'>"+grpKeys.map(function(k){var items=CATMAP[k]||[];if(q)items=items.filter(function(c){return c.indexOf(q)!==-1||k.indexOf(q)!==-1;});var open=(k===openKey)||!!q;return "<div class='chips cat-grp-body' data-panel='"+escHtml(k)+"'"+(open?"":" style='display:none'")+">"+items.map(function(c){return chipHTML(k,c);}).join("")+"</div>";}).join("")+"</div>";}
+html+="<div class='cat-grp-row'>"+grpKeys.map(function(k){var items=CATMAP[k]||[];if(q)items=items.filter(function(c){return c.indexOf(q)!==-1||k.indexOf(q)!==-1;});var open=(k===openKey)||!!q;return "<span class='cat-grp-block'><button type='button' class='cat-grp-tab"+(open?" on":"")+"' data-grp='"+escHtml(k)+"'>"+escHtml(k)+"</button><span class='chips cat-grp-body' data-panel='"+escHtml(k)+"'"+(open?"":" style='display:none'")+">"+items.map(function(c){return chipHTML(k,c);}).join("")+"</span></span>";}).join("")+"</div>";}
 else if(t==="收入"){INCCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
 else if(t==="转账"){TRANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
 else{LOANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
