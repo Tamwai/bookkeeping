@@ -2814,6 +2814,9 @@ body{padding:0 14px 104px}
 .chip,.cat-cell{min-height:40px;padding:8px 15px;font-size:14.5px;line-height:1.3;border-radius:999px;
   display:inline-flex;align-items:center;justify-content:center}
 #fieldTabs{gap:8px;margin:12px 2px 2px}
+.note-inline{margin:2px 2px 10px}
+.note-inline input{border-color:transparent;background:rgba(120,130,145,.08);padding:10px 14px;font-size:15px}
+.note-inline input:focus{background:var(--card);border-color:var(--primary)}
 .field-tab{font-size:13.5px!important;padding:7px 13px!important;min-height:36px}
 .field-tab.on{background:var(--primary);border-color:var(--primary);color:#fff;font-weight:600}
 .field-tab[data-f="→"]{border:none;background:none;min-height:36px;padding:7px 2px!important;color:var(--muted);font-weight:700}
@@ -6053,14 +6056,12 @@ function syncFieldBtn(f,val){var b=document.querySelector(".field-tab[data-f="+f
 var _mer=document.getElementById("merchant");if(_mer)_mer.addEventListener("input",function(){syncFieldBtn("商家",_mer.value);});
 var _mem=document.querySelector("select[name=member]");if(_mem)_mem.addEventListener("change",function(){syncFieldBtn("成员",_mem.value);});
 var _tag=document.getElementById("tags");if(_tag)_tag.addEventListener("input",function(){syncFieldBtn("标签",_tag.value);});
-var _note=document.querySelector("input[name=note]");if(_note)_note.addEventListener("input",function(){syncFieldBtn("备注",_note.value);});
 var _attach=document.querySelector('input[name=attach]');if(_attach)_attach.addEventListener('change',function(){var n=_attach.files&&_attach.files.length||0;syncFieldBtn("附件",n?("附件 "+n):"");});
-document.querySelectorAll(".field-tab").forEach(function(b){b.addEventListener("click",function(){var f=b.getAttribute("data-f");document.getElementById("fieldCat").style.display=(f==="类别")?"":"none";document.getElementById("fieldAcct").style.display=(f==="账户"||f==="账户2")?"":"none";var _fa=document.getElementById("fieldAttach");if(_fa)_fa.style.display=(f==="附件")?"":"none";if(f==="账户2")lastAcct=document.getElementById("account2");if(f==="账户")lastAcct=document.getElementById("account");document.getElementById("fieldMore").style.display=(["成员","商家","标签","备注","报销"].indexOf(f)!==-1)?"":"none";
-["fieldMember","fieldMerchant","merchantChipsWrap","fieldTags","tagsChipsWrap","fieldNote","fieldReimburse"].forEach(function(id){var el=document.getElementById(id);if(el)el.style.display="none";});
+document.querySelectorAll(".field-tab").forEach(function(b){b.addEventListener("click",function(){var f=b.getAttribute("data-f");document.getElementById("fieldCat").style.display=(f==="类别")?"":"none";document.getElementById("fieldAcct").style.display=(f==="账户"||f==="账户2")?"":"none";var _fa=document.getElementById("fieldAttach");if(_fa)_fa.style.display=(f==="附件")?"":"none";if(f==="账户2")lastAcct=document.getElementById("account2");if(f==="账户")lastAcct=document.getElementById("account");document.getElementById("fieldMore").style.display=(["成员","商家","标签","报销"].indexOf(f)!==-1)?"":"none";
+["fieldMember","fieldMerchant","merchantChipsWrap","fieldTags","tagsChipsWrap","fieldReimburse"].forEach(function(id){var el=document.getElementById(id);if(el)el.style.display="none";});
 if(f==="成员")document.getElementById("fieldMember").style.display="";
 if(f==="商家"){document.getElementById("fieldMerchant").style.display="";document.getElementById("merchantChipsWrap").style.display="";}
 if(f==="标签"){document.getElementById("fieldTags").style.display="";document.getElementById("tagsChipsWrap").style.display="";}
-if(f==="备注")document.getElementById("fieldNote").style.display="";
 if(f==="报销")document.getElementById("fieldReimburse").style.display="";});});
 var rbc=document.getElementById("reimburseChips");
 if(rbc)rbc.addEventListener("click",function(e){var t=e.target.closest?e.target.closest(".chip"):e.target;
@@ -6260,7 +6261,8 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 '<input type="hidden" name="interest_included" id="interestIncluded" value="0">'
                 '</div></div>'
                 + (refund_card if _rf_of else '<input type="hidden" name="refund_of" value="">') +
-                '<div class="chips" id="fieldTabs">' + "".join(f'<button type="button" class="chip cat-cell field-tab{" on" if v and not (x == "报销" and v == "非报销") else ""}" data-f="{x}">{esc(v) if v else x}</button>' for x, v in (("账户", r.get("account","")), ("→", ""), ("账户2", r.get("account2","") or ""), ("成员", r.get("member", DEFAULT_MEMBER)), ("日期", ts[:16]), ("商家", r.get("merchant","")), ("标签", " ".join(r.get("tags") or [])), ("备注", r.get("note", "")), ("报销", {0: "非报销", 1: "待报销", 2: "已报销"}[_rv]), ("附件", ""))) + '</div>'
+                '<div class="chips" id="fieldTabs">' + "".join(f'<button type="button" class="chip cat-cell field-tab{" on" if v and not (x == "报销" and v == "非报销") else ""}" data-f="{x}">{esc(v) if v else x}</button>' for x, v in (("账户", r.get("account","")), ("→", ""), ("账户2", r.get("account2","") or ""), ("成员", r.get("member", DEFAULT_MEMBER)), ("日期", ts[:16]), ("商家", r.get("merchant","")), ("标签", " ".join(r.get("tags") or [])), ("报销", {0: "非报销", 1: "待报销", 2: "已报销"}[_rv]), ("附件", ""))) + '</div>'
+                f'<div class="note-inline"><input name="note" value="{esc(r.get("note", ""))}" placeholder="备注（可留空）"></div>'
                 '<div class="card" id="fieldCat"><h3>分类</h3>' + cat_grid + cat_grid_inc + cat_grid_tran +
                 f'<div id="cat1Wrap" style="display:none"><label>大类</label><div class="combo"><input id="cat1" name="cat1" value="{esc(r.get("cat1", ""))}" placeholder="点选大类" autocomplete="off"><div class="combo-list" id="cat1List"></div></div></div>'
                 f'<div style="display:none"><label>小类</label><div class="combo"><input id="cat2" name="cat2" value="{esc(r.get("cat2", ""))}" placeholder="点选小类" autocomplete="off"><div class="combo-list" id="cat2List"></div></div></div>'
@@ -6278,7 +6280,6 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 f'<div class="full" id="merchantChipsWrap" style="display:none"><div class="chips" id="merchantChips">{merch_chips}</div>{merch_sheet}</div>'
                 f'<div class="full" id="fieldTags" style="display:none"><label>标签（多个用空格隔开）</label><input id="tags" name="tags" value="{esc(" ".join(r.get("tags") or []))}" placeholder="比如：日常 旅游" autocomplete="off"></div>'
                 f'<div class="full" id="tagsChipsWrap" style="display:none"><div class="chips" id="tagsChips">{tags_chips}</div></div>'
-                f'<div class="full" id="fieldNote"><input name="note" value="{esc(r.get("note", ""))}" placeholder="备注"></div>'
                 '</div>'
                 f'<div class="full" id="fieldReimburse" style="display:none"><div class="chips" id="reimburseChips">'
                 + "".join(f'<button type="button" class="chip cat-cell{" on" if v == _rv else ""}" data-v="{v}">{lbl}</button>'
