@@ -3176,6 +3176,9 @@ html[data-theme="dark"] .cc-status.paid{background:#12351f;color:#86efac}
 .cc-due b{font-size:21px;font-variant-numeric:tabular-nums}
 .cc-days{font-weight:800}
 .cc-days.hot{color:#dc2626}.cc-days.warm{color:#ea580c}.cc-days.ok{color:var(--muted);font-weight:600}
+/* 排序切换按钮（按还款日 / 按年费到期日）：用主题变量，深浅主题自动适配 */
+#cardSortBtn{background:var(--card);color:var(--primary-dark);border:1.5px solid var(--line)}
+#cardSortBtn:hover{background:var(--card);border-color:var(--primary);opacity:1}
 .cc-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:10px;
   border-top:1px solid var(--line);padding-top:10px}
 .cc-grid .k{font-size:12px;color:var(--muted)}
@@ -4339,6 +4342,7 @@ class Handler(BaseHTTPRequestHandler):
             c["fee_rule"] = rule
             c["fee_text"] = ""
             c["fee_alert"] = False
+            c["fee_eff"] = None  # 下一次年费到期 YYYY-MM，年费排序用
             mode = rule.get("mode", "")
             if not mode:
                 continue
@@ -4350,6 +4354,7 @@ class Handler(BaseHTTPRequestHandler):
                 ey = today.year if em >= today.month else today.year + 1
                 eff = f"{ey:04d}-{em:02d}"
                 months_left = (ey - today.year) * 12 + em - today.month
+                c["fee_eff"] = f"{ey:04d}-{em:02d}"  # 下一次年费到期 YYYY-MM（年费排序用）
                 start = f"{ey - 1:04d}-{em:02d}-01"
                 cyc = [r for r in recs if r.get("account") == c["name"]
                        and r["type"] == "支出" and not is_refund(r)
@@ -4390,6 +4395,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 grp = 2
             return (grp, c["due"] or date(9999, 1, 1), -c["remain"], c["name"])
+        def grp_of(c):
+            if c["remain"] > 0:
+                return 0
+            if c["status"] == "未出账" or c["debt"] > 0.005:
+                return 1
+            return 2
         cards.sort(key=sort_key)
         tot_billed = sum(c["billed"] for c in cards)
         tot_remain = sum(c["remain"] for c in cards)
@@ -4438,7 +4449,15 @@ class Handler(BaseHTTPRequestHandler):
                 sub = '账单日未设'
             refund_note = f'<div class="sub">含退款 ¥{money(c["refund"])}</div>' if c["refund"] else ""
             _set = quote(encode_entity("account", c["name"], "", ""))
-            rows += (f'<div class="cc-card" onclick="location.href=\'/billing?account={quote(c["name"])}&ym={ym}\'">'
+            # 前端年费排序用数据属性：data-grp 还款状态分组、data-due 本期还款日、
+            # data-fee 年费到期日（只存月份，取当月 1 号）、data-remain 还差（欠款口径）
+            _fee_eff = c.get("fee_eff")
+            _fee_d = _fee_eff + "-01" if _fee_eff else ""
+            rows += (f'<div class="cc-card" data-grp="{grp_of(c)}" '
+                     f'data-due="{c["due"].isoformat() if c["due"] else ""}" '
+                     f'data-fee="{_fee_d}" data-remain="{c["remain"]:.2f}" '
+                     f'data-name="{esc(c["name"])}" '
+                     f'onclick="location.href=\'/billing?account={quote(c["name"])}&ym={ym}\'">'
                      f'<div class="cc-head">{acct_badge(c["name"])}'
                      f'<span class="nm">{esc(c["name"])}</span>'
                      f'<span class="cc-status {c["cls"]}">{c["status"]}</span>'
@@ -4457,7 +4476,50 @@ class Handler(BaseHTTPRequestHandler):
                      + (f'<div class="cc-due" style="{"color:#dc2626;font-weight:700" if c.get("fee_alert") else ""}">'
                         f'{esc(c["fee_text"])}</div>' if c.get("fee_text") else '')
                      + '</div>')
-        body = hero + f'<div class="card-board">{rows}</div>'
+        # 「查看年费」切换按钮 + 前端排序 JS：点击循环切换 [按还款日] <-> [按年费到期日]，
+        # 直接对已渲染卡片重排 DOM，偏好存 localStorage（bk-card-sort）。
+        # 排序键（与后端 sort_key 同口径）：分组 data-grp（待还>未出账>已还清）在前，
+        # 组内按日期升序——还款日模式用 data-due；年费模式用 data-due 与 data-fee
+        # （年费到期日，只存月份取当月 1 号）取其小者；同日期按 data-remain 从大到小，
+        # 再按卡名；无日期的排最后。
+        sort_js = """<script>
+function _cardKey(c,mode){
+  var due=c.getAttribute("data-due")||"";
+  var fee=c.getAttribute("data-fee")||"";
+  var near=due;
+  if(mode==="fee"){near=(due&&fee)?(due<fee?due:fee):(due||fee);}
+  return [parseInt(c.getAttribute("data-grp")||"2",10),
+          near||"9999-12-31",
+          -(parseFloat(c.getAttribute("data-remain"))||0),
+          c.getAttribute("data-name")||""];
+}
+function _cardCmp(a,b,mode){
+  var ka=_cardKey(a,mode),kb=_cardKey(b,mode);
+  for(var i=0;i<ka.length;i++){if(ka[i]<kb[i])return -1;if(ka[i]>kb[i])return 1;}
+  return 0;
+}
+function _cardSortMode(){
+  try{return localStorage.getItem("bk-card-sort")==="fee"?"fee":"due";}catch(e){return "due";}
+}
+function _cardApply(mode){
+  var board=document.querySelector(".card-board");if(!board)return;
+  var cards=Array.prototype.slice.call(board.querySelectorAll(".cc-card"));
+  cards.sort(function(a,b){return _cardCmp(a,b,mode);});
+  cards.forEach(function(c){board.appendChild(c);});
+  var btn=document.getElementById("cardSortBtn");
+  if(btn)btn.textContent=(mode==="fee")?"💳 按还款日排序":"📅 查看年费";
+}
+function toggleCardSort(){
+  var next=(_cardSortMode()==="due")?"fee":"due";
+  try{localStorage.setItem("bk-card-sort",next);}catch(e){}
+  _cardApply(next);
+}
+(function(){_cardApply(_cardSortMode());})();
+</script>"""
+        btn = ('<div class="top-actions" style="margin:12px 0 0">'
+               '<button type="button" class="btn btn-sm" id="cardSortBtn" '
+               'onclick="toggleCardSort()">📅 查看年费</button></div>')
+        body = hero + btn + f'<div class="card-board">{rows}</div>' + sort_js
         self._send(page("信用卡还款", "", body, tab="accounts"))
 
     def _accounts(self, recs, get):
