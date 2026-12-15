@@ -4171,7 +4171,10 @@ class Handler(BaseHTTPRequestHandler):
         if ledger != ALL_LEDGERS:
             rows = [r for r in rows if r["ledger"] == ledger]
         if _t:
-            rows = [r for r in rows if r.get("type", "") == _t]
+            if _t == "借贷":
+                rows = [r for r in rows if r.get("type", "") in ("借入", "借出", "还款", "收款")]
+            else:
+                rows = [r for r in rows if r.get("type", "") == _t]
         if start:
             rows = [r for r in rows if r.get("ts", "")[:10] >= start]
         if end:
@@ -4189,7 +4192,9 @@ class Handler(BaseHTTPRequestHandler):
                 qamt = None
             ql = q.lower()
             rows = [r for r in rows
-                    if ql in ((r.get("note") or "") + (r.get("merchant") or "") +
+                    if ql in ((r.get("type") or "") +
+                              (" 借贷" if r.get("type") in ("借入", "借出", "还款", "收款") else "") +
+                              (r.get("note") or "") + (r.get("merchant") or "") +
                               " ".join(r.get("tags") or []) +
                               (r.get("cat1") or "") + (r.get("cat2") or "") +
                               (r.get("member") or "") + (r.get("account") or "") +
@@ -4199,7 +4204,12 @@ class Handler(BaseHTTPRequestHandler):
         _total = len(rows)
         rows = rows[(_page - 1) * _pagesz:_page * _pagesz]
         type_opts = "".join(f'<option value="{t}"{" selected" if t == _t else ""}>{t}</option>'
-                            for t in ("收入", "支出", "转账", "借贷"))
+                            for t in ("收入", "支出", "转账"))
+        type_opts += ('<optgroup label="借贷">'
+                      f'<option value="借贷"{" selected" if _t == "借贷" else ""}>借贷（全部）</option>'
+                      + "".join(f'<option value="{t}"{" selected" if t == _t else ""}>{t}</option>'
+                                for t in ("借入", "借出", "还款", "收款"))
+                      + '</optgroup>')
         rbopts = "".join(f'<option value="{v}"{" selected" if v == rb else ""}>{lbl}</option>'
                          for v, lbl in (("", "全部"), ("1", "待报销"), ("2", "已报销"), ("any", "报销相关")))
         _pages = (_total + _pagesz - 1) // _pagesz if _total else 1
