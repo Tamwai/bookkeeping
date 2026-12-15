@@ -3969,11 +3969,11 @@ class Handler(BaseHTTPRequestHandler):
                 f'<tr class="cat-row cat-sub"><td style="padding-left:28px;border:none">'
                 f'<div style="display:flex;align-items:center;gap:8px">'
                 f'<span style="width:8px;height:8px;border-radius:50%;background:{_dot(_c1 + _c2)}"></span>'
-                f'<a href="/stats?ledger={quote(ledger)}&ym={ym}&cat1={quote(_c1)}&cat2={quote(_c2)}" '
+                f'<a href="/stats?ledger={quote(ledger)}&ym={ym}&cat1={quote(_c1)}&cat2={quote(_c2)}#catViewList" '
                 f'style="text-decoration:none;color:inherit;flex:1">{esc(_c2)}</a>'
                 f'<div class="bar-wrap" style="flex:1"><div class="bar exp" '
                 f'style="width:{(v / _max_sub * 100) if _max_sub else 0:.1f}%"></div></div></div></td>'
-                f'<td class="num" style="border:none"><a href="/stats?ledger={quote(ledger)}&ym={ym}&cat1={quote(_c1)}&cat2={quote(_c2)}" '
+                f'<td class="num" style="border:none"><a href="/stats?ledger={quote(ledger)}&ym={ym}&cat1={quote(_c1)}&cat2={quote(_c2)}#catViewList" '
                 f'style="text-decoration:none;color:inherit">¥{money(v)}</a>'
                 f'<br><span class="muted">{(v / _tot * 100) if _tot else 0:.1f}%</span></td></tr>'
                 for _c2, v in sorted(_cat1_sub[_c1].items(), key=lambda kv: -kv[1]))
@@ -3981,7 +3981,7 @@ class Handler(BaseHTTPRequestHandler):
                 f'<details class="cat-group"{_open}>'
                 f'<summary class="cat-group-summary">'
                 f'<span><span class="cat-dot" style="background:{_dot(_c1)}"></span>'
-                f'<a href="/stats?ledger={quote(ledger)}&ym={ym}&cat1={quote(_c1)}" '
+                f'<a href="/stats?ledger={quote(ledger)}&ym={ym}&cat1={quote(_c1)}#catViewList" '
                 f'style="text-decoration:none;color:inherit">{esc(_c1)}</a></span>'
                 f'<span class="cat-group-amt">¥{money(_tot)}'
                 f'<span class="muted cat-group-pc">{_pc1:.1f}%</span></span>'
@@ -4084,10 +4084,14 @@ class Handler(BaseHTTPRequestHandler):
                 _acc += _pc
                 _leg += (f'<div><i style="background:{_pal[_i % len(_pal)]}"></i>{esc(_k)}'
                          f'<span class="v">¥{money(_v)}</span><span class="pc">{_pc:.1f}%</span></div>')
-            donut = (f'<div class="chart-card"><h3>{ym} 支出分类占比</h3><div class="donut-wrap">'
+            donut = (f'<div class="chart-card"><h3>'
+                     f'<span>{ym} 支出分类占比</span>'
+                     f'<button type="button" id="catViewToggle" class="btn btn-ghost btn-sm" style="margin-left:8px;padding:3px 10px;font-size:12px;min-height:26px">显示大类</button>'
+                     f'</h3><div class="donut-wrap">'
                      f'<div class="donut" style="background:conic-gradient({",".join(_segs)})">'
                      f'<div class="donut-c">支出<b>¥{money(_ctot)}</b></div></div>'
-                     f'<div class="donut-legend">{_leg}</div></div></div>')
+                     f'<div class="donut-legend">{_leg}</div></div>'
+                     f'<div id="catViewBars" class="cat-view-bars"></div></div>')
         else:
             donut = f'<div class="chart-card"><h3>{ym} 支出分类占比</h3><div class="empty">本月没有支出记录</div></div>'
         _inc = {}
@@ -4161,7 +4165,7 @@ class Handler(BaseHTTPRequestHandler):
                 f'<button type="submit">查看</button></div></form>'
                 + month_nav + month_card + pend_line + trend_svg + '<div class="chart-grid">' + donut + inc_chart + '</div>' + bal_chart +
                 f'<h2 style="display:flex;align-items:center;gap:8px">{ym} 支出分类 <span class="pill">{len(_sorted_c1)} 大类</span>'
-                f'<button type="button" id="catViewToggle" class="btn btn-ghost btn-sm" style="margin-left:auto;padding:3px 10px;font-size:12px;min-height:26px">显示大类</button></h2>'
+                f'<button type="button" id="catViewListToggle" class="btn btn-ghost btn-sm" style="margin-left:auto;padding:3px 10px;font-size:12px;min-height:26px">显示大类</button></h2>'
                 f'<div id="catViewList">{cat_rows_html or '<p class="muted">本月没有支出记录</p>'}</div>'
                 + (
                     f'<details class="cat-group"><summary class="cat-group-summary">'
@@ -4203,13 +4207,70 @@ class Handler(BaseHTTPRequestHandler):
 (function(){{
   function money(x){{var v=parseFloat(x);if(isNaN(v))v=0;if(Math.abs(v)<0.005)v=0;return v.toFixed(2);}}
   function esc(s){{return String(s).replace(/[&<>"']/g,function(c){{return {{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c];}});}}
+  // 1) 环形图 + 横向百分条切换（catViewToggle + catViewBars）
+  var CAT1 = {json.dumps(_cat1_js, ensure_ascii=False)};
   var CAT2_BY_C1 = {json.dumps(_cat2_by_cat1, ensure_ascii=False)};
-  var _pal = {json.dumps(_pal[:len(_cat1_js)], ensure_ascii=False)};
   var CTOT = {_ctot};
+  var PAL = {json.dumps(_pal[:len(_cat1_js)], ensure_ascii=False)};
+  var donutToggle = document.getElementById('catViewToggle');
+  var barsBox = document.getElementById('catViewBars');
+  var isBigDonut = true;
+  function renderBars(data, title){{
+    if(!data.length){{ barsBox.innerHTML='<p class="muted">无数据</p>'; return; }}
+    var maxV = data[0][1];
+    barsBox.innerHTML = '<h4 style="margin:12px 0 6px">'+title+'</h4>'
+      + data.map(function(d,i){{
+        var pc = (d[1]/CTOT*100).toFixed(1);
+        return '<div class="hbar"><div class="top"><span style="display:inline-flex;align-items:center;gap:6px">'
+          + '<i style="width:8px;height:8px;border-radius:50%;background:'+PAL[i%PAL.length]+'"></i>'
+          + '<a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'#catViewList" style="text-decoration:none;color:inherit">'+esc(d[0])+'</a>'
+          + '</span><span class="v">¥'+money(d[1])+'</span><span class="muted">'+pc+'%</span></div>'
+          + '<div class="bar-wrap"><div class="bar exp" style="width:'+(d[1]/maxV*100).toFixed(1)+'%;background:'+PAL[i%PAL.length]+'"></div></div></div>';
+      }}).join("");
+  }}
+  function renderDonut(data){{
+    var acc=0, segs="", leg="";
+    data.forEach(function(d,i){{
+      var pc=d[1]/CTOT*100;
+      segs+=PAL[i%PAL.length]+" "+acc.toFixed(2)+"% "+(acc+pc).toFixed(2)+"%";
+      acc+=pc;
+      leg+='<div><i style="background:'+PAL[i%PAL.length]+'"></i><a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'#catViewList" style="text-decoration:none;color:inherit">'+esc(d[0])+'</a>'
+        +'<span class="v">¥'+money(d[1])+'</span><span class="pc">'+pc.toFixed(1)+'%</span></div>';
+    }});
+    var donutEl=document.querySelector('.donut');
+    var legEl=document.querySelector('.donut-legend');
+    if(donutEl) donutEl.style.background='conic-gradient('+segs+')';
+    if(legEl) legEl.innerHTML=leg;
+  }}
+  if(donutToggle){{
+    donutToggle.addEventListener('click',function(){{
+      isBigDonut=!isBigDonut;
+      donutToggle.textContent=isBigDonut?'显示大类':'显示小类';
+      if(isBigDonut){{
+        renderDonut(CAT1);
+        renderBars(CAT1, '大类金额');
+      }}else{{
+        var flat=[];
+        for(var c1 in CAT2_BY_C1){{
+          for(var c2 in CAT2_BY_C1[c1]) flat.push([c1+' / '+c2, CAT2_BY_C1[c1][c2]]);
+        }}
+        flat.sort(function(a,b){{return b[1]-a[1];}});
+        var donutData=flat.slice(0,7);
+        var other=flat.slice(7).reduce(function(s,d){{return s+d[1];}},0);
+        if(other>0) donutData.push(['其他',other]);
+        renderDonut(donutData);
+        renderBars(flat.slice(0,20), '小类金额（前 20）');
+      }}
+    }});
+  }}
+  // 初始渲染
+  if(isBigDonut){{ renderBars(CAT1, '大类金额'); }}
+
+  // 2) 分类列表切换（catViewListToggle 按钮，catViewList 容器）
   var LIST = document.getElementById('catViewList');
-  var TOGGLE = document.getElementById('catViewToggle');
-  var bigHTML = LIST ? LIST.innerHTML : '';   // 服务端已渲染的大类分组视图，切回时直接还原
-  var isBig = true;  // true=显示大类, false=显示小类
+  var TOGGLE = document.getElementById('catViewListToggle');
+  var bigHTML = LIST ? LIST.innerHTML : '';
+  var isBigList = true;
   var flat = [];
   for(var c1 in CAT2_BY_C1){{
     for(var c2 in CAT2_BY_C1[c1]){{
@@ -4224,7 +4285,7 @@ class Handler(BaseHTTPRequestHandler):
     var rows = flat.slice(0,20).map(function(d){{
       var pc = CTOT ? (d[2]/CTOT*100).toFixed(1) : '0.0';
       var w = smax ? (d[2]/smax*100).toFixed(1) : 0;
-      var link = '/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'&cat2='+encodeURIComponent(d[1]);
+      var link = '/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'&cat2='+encodeURIComponent(d[1])+'#catViewList';
       return '<div class="hbar"><div class="top"><span>'+esc(d[1])+' <span class="muted">· '+esc(d[0])+'</span></span>'
         + '<span class="v"><a href="'+link+'" style="text-decoration:none;color:inherit">¥'+money(d[2])+'</a></span>'
         + '<span class="muted">'+pc+'%</span></div>'
@@ -4234,9 +4295,9 @@ class Handler(BaseHTTPRequestHandler):
   }}
   if(TOGGLE){{
     TOGGLE.addEventListener('click',function(){{
-      isBig = !isBig;
-      TOGGLE.textContent = isBig ? '显示大类' : '显示小类';
-      if(LIST) LIST.innerHTML = isBig ? bigHTML : smallHTML();
+      // 如果点击时环形图在大类模式，同步切换；否则各自独立
+      isBigList = !isBigList;
+      if(LIST) LIST.innerHTML = isBigList ? bigHTML : smallHTML();
     }});
   }}
 }})();
