@@ -3909,10 +3909,12 @@ class Handler(BaseHTTPRequestHandler):
                 + month_nav(extra) + filt + sum_card + listing + combo_js)
         self._send(page(f"{account} {ym} {period}", "", body, tab="accounts"))
 
-    # ---- 统计 ----
+        # ---- 统计 ----
     def _stats(self, recs, get):
         ledger = get("ledger", default_ledger())
         ym = get("ym", "")
+        _cat1_filter = get("cat1", "")
+        _cat2_filter = get("cat2", "")
         lrecs = recs if ledger == ALL_LEDGERS else [r for r in recs if r["ledger"] == ledger]
         if not ym:
             ym = months_of(lrecs)[0] if lrecs else ""
@@ -3926,8 +3928,13 @@ class Handler(BaseHTTPRequestHandler):
                 e[1] += float(r["amount"])
         _cat1_total = {}
         _cat1_sub = {}  # cat1 -> {cat2 -> amount}
+        _sorted_c1 = []
         for r in lrecs:
             if r["ts"].startswith(ym) and r["type"] == "支出":
+                if _cat1_filter and r.get("cat1") != _cat1_filter:
+                    continue
+                if _cat2_filter and r.get("cat2") != _cat2_filter:
+                    continue
                 _c1 = r.get("cat1") or "未分类"
                 _c2 = r.get("cat2") or ""
                 _amt = exp_amount(r)
@@ -3936,11 +3943,6 @@ class Handler(BaseHTTPRequestHandler):
                 _cat1_sub[_c1][_c2] = _cat1_sub[_c1].get(_c2, 0.0) + _amt
         cat_total = sum(_cat1_total.values()) or 1.0
         cat_max = max(_cat1_total.values()) if _cat1_total else 0.0
-        _palette = ["#f97316", "#14b8a6", "#3b82f6", "#a855f7", "#ec4899", "#eab308", "#22c55e", "#64748b"]
-        def _dot(name):
-            return _palette[sum(ord(c) for c in name) % len(_palette)]
-        # 两层结构：默认只展开金额最大的那个大类，其余折叠
-        cat_rows_html = ""
         _sorted_c1 = sorted(_cat1_total.items(), key=lambda kv: -kv[1])
         for _i, (_c1, _tot) in enumerate(_sorted_c1):
             _open = " open" if _i == 0 else ""
@@ -3950,15 +3952,20 @@ class Handler(BaseHTTPRequestHandler):
                 f'<tr class="cat-row cat-sub"><td style="padding-left:28px;border:none">'
                 f'<div style="display:flex;align-items:center;gap:8px">'
                 f'<span style="width:8px;height:8px;border-radius:50%;background:{_dot(_c1 + _c2)}"></span>'
-                f'{esc(_c2)}<div class="bar-wrap" style="flex:1"><div class="bar exp" '
+                f'<a href="/stats?ledger={quote(ledger)}&ym={ym}&cat1={quote(_c1)}&cat2={quote(_c2)}" '
+                f'style="text-decoration:none;color:inherit;flex:1">{esc(_c2)}</a>'
+                f'<div class="bar-wrap" style="flex:1"><div class="bar exp" '
                 f'style="width:{(v / _max_sub * 100) if _max_sub else 0:.1f}%"></div></div></div></td>'
-                f'<td class="num" style="border:none">¥{money(v)}<br><span class="muted">'
-                f'{(v / _tot * 100) if _tot else 0:.1f}%</span></td></tr>'
+                f'<td class="num" style="border:none"><a href="/stats?ledger={quote(ledger)}&ym={ym}&cat1={quote(_c1)}&cat2={quote(_c2)}" '
+                f'style="text-decoration:none;color:inherit">¥{money(v)}</a>'
+                f'<br><span class="muted">{(v / _tot * 100) if _tot else 0:.1f}%</span></td></tr>'
                 for _c2, v in sorted(_cat1_sub[_c1].items(), key=lambda kv: -kv[1]))
             cat_rows_html += (
                 f'<details class="cat-group"{_open}>'
                 f'<summary class="cat-group-summary">'
-                f'<span><span class="cat-dot" style="background:{_dot(_c1)}"></span>{esc(_c1)}</span>'
+                f'<span><span class="cat-dot" style="background:{_dot(_c1)}"></span>'
+                f'<a href="/stats?ledger={quote(ledger)}&ym={ym}&cat1={quote(_c1)}" '
+                f'style="text-decoration:none;color:inherit">{esc(_c1)}</a></span>'
                 f'<span class="cat-group-amt">¥{money(_tot)}'
                 f'<span class="muted cat-group-pc">{_pc1:.1f}%</span></span>'
                 f'</summary>'
@@ -4060,10 +4067,14 @@ class Handler(BaseHTTPRequestHandler):
                 _acc += _pc
                 _leg += (f'<div><i style="background:{_pal[_i % len(_pal)]}"></i>{esc(_k)}'
                          f'<span class="v">¥{money(_v)}</span><span class="pc">{_pc:.1f}%</span></div>')
-            donut = (f'<div class="chart-card"><h3>{ym} 支出分类占比</h3><div class="donut-wrap">'
+            donut = (f'<div class="chart-card"><h3>'
+                     f'<span>{ym} 支出分类占比</span>'
+                     f'<button type="button" id="catViewToggle" class="btn btn-ghost btn-sm" style="margin-left:8px;padding:3px 10px;font-size:12px;min-height:26px">显示大类</button>'
+                     f'</h3><div class="donut-wrap">'
                      f'<div class="donut" style="background:conic-gradient({",".join(_segs)})">'
                      f'<div class="donut-c">支出<b>¥{money(_ctot)}</b></div></div>'
-                     f'<div class="donut-legend">{_leg}</div></div></div>')
+                     f'<div class="donut-legend">{_leg}</div></div>'
+                     f'<div id="catViewBars" class="cat-view-bars"></div></div>')
         else:
             donut = f'<div class="chart-card"><h3>{ym} 支出分类占比</h3><div class="empty">本月没有支出记录</div></div>'
         _inc = {}
@@ -4155,12 +4166,90 @@ class Handler(BaseHTTPRequestHandler):
                     + (f'<table><tr><th>商家</th><th class="num">金额</th></tr>{mchrows or ""}</table>'
                        if merchs else f'<p class="muted" style="padding:10px 14px">本月支出没有商家信息</p>')
                     + '</details>' if merchs else ''))
+        # 统计页：支出分类 donut 切换大类/小类
+        cat_toggle_js = ""
+        if _ctot > 0:
+            # 服务端把两套数据都传给前端
+            _cat1_items = sorted(_cat1.items(), key=lambda kv: -kv[1])
+            _cat1_items7 = _cat1_items[:7] if len(_cat1_items) > 7 else _cat1_items
+            _cat1_other = sum(v for _, v in _cat1_items[7:]) if len(_cat1_items) > 7 else 0.0
+            _cat1_js = _cat1_items7 + ([("其他", _cat1_other)] if _cat1_other > 0 else [])
+            # 完整小类数据（按 cat1 分组）
+            _cat2_by_cat1 = {}
+            for r in lrecs:
+                if r["ts"].startswith(ym) and r["type"] == "支出":
+                    _c1 = r.get("cat1") or "未分类"
+                    _c2 = r.get("cat2") or "未分类"
+                    _amt = exp_amount(r)
+                    _cat2_by_cat1.setdefault(_c1, {})
+                    _cat2_by_cat1[_c1][_c2] = _cat2_by_cat1[_c1].get(_c2, 0.0) + _amt
+            cat_toggle_js = f"""
+<script>
+(function(){{
+  var CAT1 = {json.dumps(_cat1_js, ensure_ascii=False)};
+  var CAT2_BY_C1 = {json.dumps(_cat2_by_cat1, ensure_ascii=False)};
+  var CTOT = {_ctot};
+  var PAL = {json.dumps(_pal[:len(_cat1_js)], ensure_ascii=False)};
+  var toggleBtn = document.getElementById('catViewToggle');
+  var barsBox = document.getElementById('catViewBars');
+  var isBig = true; // true=大类, false=小类
+  function renderBars(data, title){{
+    if(!data.length){{ barsBox.innerHTML='<p class="muted">无数据</p>'; return; }}
+    var maxV = data[0][1];
+    barsBox.innerHTML = '<h4 style="margin:12px 0 6px">'+title+'</h4>'
+      + data.map(function(d,i){{
+        var pc = (d[1]/CTOT*100).toFixed(1);
+        return '<div class="hbar"><div class="top"><span style="display:inline-flex;align-items:center;gap:6px">'
+          + '<i style="width:8px;height:8px;border-radius:50%;background:'+PAL[i%PAL.length]+'"></i>'
+          + '<a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'" style="text-decoration:none;color:inherit">'+d[0]+'</a>'
+          + '</span><span class="v">¥{money(d[1])}</span><span class="muted">'+pc+'%</span></div>'
+          + '<div class="bar-wrap"><div class="bar exp" style="width:'+(d[1]/maxV*100).toFixed(1)+'%;background:'+PAL[i%PAL.length]+'"></div></div></div>';
+      }}).join("");
+  }}
+  function renderDonut(data){{
+    var acc=0, segs="", leg="";
+    data.forEach(function(d,i){{
+      var pc=d[1]/CTOT*100;
+      segs+=PAL[i%PAL.length]+" "+acc.toFixed(2)+"% "+(acc+pc).toFixed(2)+"%";
+      acc+=pc;
+      leg+='<div><i style="background:'+PAL[i%PAL.length]+'"></i><a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'" style="text-decoration:none;color:inherit">'+d[0]+'</a>'
+        +'<span class="v">¥{money(d[1])}</span><span class="pc">'+pc.toFixed(1)+'%</span></div>';
+    }});
+    document.querySelector('.donut').style.background='conic-gradient('+segs+')';
+    document.querySelector('.donut-legend').innerHTML=leg;
+  }}
+  if(toggleBtn){{
+    toggleBtn.addEventListener('click',function(){{
+      isBig=!isBig;
+      toggleBtn.textContent=isBig?'显示大类':'显示小类';
+      if(isBig){{
+        renderDonut(CAT1);
+        renderBars(CAT1, '大类金额');
+      }}else{{
+        // 小类：扁平化所有小类
+        var flat=[];
+        for(var c1 in CAT2_BY_C1){{
+          for(var c2 in CAT2_BY_C1[c1]) flat.push([c1+' / '+c2, CAT2_BY_C1[c1][c2]]);
+        }}
+        flat.sort(function(a,b){{return b[1]-a[1];}});
+        var donutData=flat.slice(0,7);
+        var other=flat.slice(7).reduce(function(s,d){{return s+d[1];}},0);
+        if(other>0) donutData.push(['其他',other]);
+        renderDonut(donutData);
+        renderBars(flat.slice(0,20), '小类金额（前 20）');
+      }}
+    }});
+  }}
+  // 初始渲染
+  if(isBig){{ renderBars(CAT1, '大类金额'); }}
+}})();
+</script>
+""".format(ledger=ledger, ym=ym)
+
+        body += cat_toggle_js
         self._send(page("统计", "", body, tab="stats",
                         ledger_html=ledger_topbar("/stats", recs, ledger,
                                                   keep={"ym": ym}, allow_all=True)))
-
-    # ---- 搜索 ----
-    def _search(self, recs, get):
         q = get("q", "")
         ledger = get("ledger", "") or ALL_LEDGERS
         rb = get("rb", "")
