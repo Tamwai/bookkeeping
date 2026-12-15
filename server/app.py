@@ -6026,7 +6026,17 @@ function renderChipsForType(){
 }
 function filterAcctChips(){var _t=document.getElementById("typeSel").value;var _isYS=(_t==="借入"||_t==="收款")?1:((_t==="借出"||_t==="还款")?2:0);var _target=(lastAcct&&lastAcct.id==="account2")?2:1;var _showYS=_isYS&&_target===_isYS;var yc=document.getElementById("ysChips"),nc=document.getElementById("normalChips");if(yc)yc.style.display=_showYS?"flex":"none";if(nc)nc.style.display=_showYS?"none":"flex";var t=document.getElementById("typeSel").value;var isYS=(t==="借入"||t==="收款")?1:((t==="借出"||t==="还款")?2:0);var target=(lastAcct&&lastAcct.id==="account2")?2:1;document.querySelectorAll("#acctChips .chip[data-v],#acctAllList .chip[data-v]").forEach(function(b){var v=b.getAttribute("data-v");var show=true;if(isYS&&target===isYS)show=YSACCTS.indexOf(v)!==-1;if(isYS&&target!==isYS)show=YSACCTS.indexOf(v)===-1;b.style.display=show?"":"none";});}
 document.querySelectorAll(".field-tab").forEach(function(b){b.addEventListener("click",function(){setTimeout(renderChipsForType,50);});});
-var db=document.querySelector(".field-tab[data-f=日期]");if(db)db.addEventListener("click",function(){var ti=document.getElementById("tsInput");if(ti){ti.style.display="";if(ti.showPicker){try{ti.showPicker();}catch(e){ti.focus();}}else{ti.focus();}}});
+// 日期选择：改用底部弹层，不依赖隐藏输入框的原生弹层（原生弹层锚到 0,0 左上角且选不中）
+var tsSheet=document.createElement("div");tsSheet.id="tsSheet";tsSheet.className="sheet";tsSheet.style.display="none";tsSheet.style.zIndex="120";
+tsSheet.innerHTML='<div class="sheet-box"><div class="sheet-head"><button type="button" id="tsSheetClose">∨</button><b>选择日期时间</b></div>'
++'<div style="padding:12px"><input type="date" id="tsDate" style="width:100%;font-size:16px">'
++'<input type="time" id="tsTime" style="width:100%;font-size:16px;margin-top:8px">'
++'<button type="button" id="tsOk" class="btn" style="width:100%;margin-top:14px">确定</button></div></div>';
+document.body.appendChild(tsSheet);
+var db=document.querySelector(".field-tab[data-f=日期]");if(db)db.addEventListener("click",function(){var ti=document.getElementById("tsInput");var v=(ti&&ti.value||"").replace("T"," ");var dp=document.getElementById("tsDate"),tp=document.getElementById("tsTime");if(dp)dp.value=v.slice(0,10)||new Date().toISOString().slice(0,10);if(tp)tp.value=v.slice(11,16)||"12:00";tsSheet.style.display="block";});
+var tsc=document.getElementById("tsSheetClose");if(tsc)tsc.addEventListener("click",function(){tsSheet.style.display="none";});
+tsSheet.addEventListener("click",function(e){if(e.target===tsSheet)tsSheet.style.display="none";});
+var tok=document.getElementById("tsOk");if(tok)tok.addEventListener("click",function(){var dp=document.getElementById("tsDate"),tp=document.getElementById("tsTime");var d=dp&&dp.value||"",hm=tp&&tp.value||"12:00";if(d){var ti=document.getElementById("tsInput");if(ti)ti.value=d+"T"+hm;syncFieldBtn("日期",d.slice(5).replace("-","/")+" "+hm);}tsSheet.style.display="none";});
 var msh=document.getElementById("merchSheet");if(msh)msh.addEventListener("click",function(e){if(e.target===msh)msh.style.display="none";});
 var mal=document.getElementById("merchAllList");if(mal)mal.addEventListener("click",function(e){var t=e.target;if(t.getAttribute&&t.getAttribute("data-v")){var mi=document.getElementById("merchant");mi.value=t.getAttribute("data-v");syncFieldBtn("商家",mi.value);document.getElementById("merchSheet").style.display="none";}});
 var mab=document.getElementById("merchAllBtn");if(mab)mab.addEventListener("click",function(){document.getElementById("merchSheet").style.display="block";});
