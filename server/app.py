@@ -6088,8 +6088,10 @@ var ase=document.getElementById("acctSearch");if(ase)ase.addEventListener("input
 var asc=document.getElementById("acctSheetClose");if(asc)asc.addEventListener("click",function(){document.getElementById("acctSheet").style.display="none";});
 var asheet=document.getElementById("acctSheet");if(asheet)asheet.addEventListener("click",function(e){if(e.target===asheet)asheet.style.display="none";});
 document.querySelectorAll("input,textarea,select").forEach(function(el){el.addEventListener("focus",function(){setTimeout(function(){var _r=el.getBoundingClientRect();if(_r.top<0||_r.bottom>window.innerHeight)el.scrollIntoView({block:"center",behavior:"smooth"});},300);});});
-// 提交防丢：新增支出/收入若类别为空（误触保存条或没点中胶囊），自动回填该类型默认类别，避免静默丢类别
+        // 提交防丢：新增支出/收入若类别为空（误触保存条或没点中胶囊），自动回填该类型默认类别，避免静默丢类别
 (function(){var _f=document.getElementById("addForm");if(!_f)return;_f.addEventListener("submit",function(){var _t=document.getElementById("typeSel").value;if((_t==="支出"||_t==="收入")&&!document.getElementById("cat2").value){var _d=CATDEFAULTS[_t]||[];if(_d[1]){document.getElementById("cat1").value=_d[0]||"";document.getElementById("cat2").value=_d[1];}}});})();
+        // 清空默认：把预填的类别、账户、成员、商家、标签、备注、利息都清空（金额也清空）
+var _cd=document.getElementById("clearDefaultsBtn");if(_cd)_cd.addEventListener("click",function(){document.getElementById("amount").value="";document.getElementById("cat1").value="";document.getElementById("cat2").value="";document.getElementById("account").value="";document.getElementById("account2").value="";var _ms=document.querySelector("select[name=member]");if(_ms)_ms.value="";var _mc=document.getElementById("memberChips");if(_mc)_mc.querySelectorAll(".chip").forEach(function(b){b.classList.remove("on");});syncFieldBtn("成员","");var _mer=document.getElementById("merchant");if(_mer){_mer.value="";syncFieldBtn("商家","");}var _tag=document.getElementById("tags");if(_tag){_tag.value="";syncFieldBtn("标签","");}var _note=document.querySelector("input[name=note]");if(_note){_note.value="";}syncFieldBtn("备注","");var _int=document.getElementById("interestIncluded");if(_int)_int.value="0";var _imb=document.getElementById("interestModeBtn");if(_imb)_imb.textContent="金额不含利息";var _iw=document.getElementById("interestWrap");if(_iw){var _inp=_iw.querySelector("input[name=interest]");if(_inp)_inp.style.display="none";}var _pb=document.getElementById("catPickBtn");if(_pb)_pb.textContent="选择类别";markChips(document.getElementById("cats1chips"),"");markChips(document.getElementById("cats2chips"),"");var _ab=document.getElementById("acctChips");if(_ab)markChips(_ab,"");});
 var imb=document.getElementById("interestModeBtn");var _intShown=false;if(imb)imb.addEventListener("click",function(){var w=document.getElementById("interestWrap");var inp=w.querySelector("input[name=interest]");if(!_intShown){_intShown=true;inp.style.display="";imb.textContent="金额不含利息";return;}var h=document.getElementById("interestIncluded");h.value=(h.value==="1")?"0":"1";imb.textContent=(h.value==="1")?"金额含利息":"金额不含利息";});
 var _pb=document.getElementById("catPickBtn");if(_pb&&document.getElementById("cat2").value)_pb.textContent=document.getElementById("cat2").value;
 document.querySelectorAll(".cat-cell[data-c2]").forEach(function(b){b.addEventListener("click",function(){if(_pb)_pb.textContent=b.getAttribute("data-c2");});});
@@ -6342,7 +6344,9 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 + self._form_fields(recs, pre) +
                 '<div class="form-row" id="fieldAttach" style="display:none"><label>附件</label>'
                 '<input type="file" name="attach" multiple accept="image/*,.pdf"></div>'
-                '<div class="form-actions"><button type="submit">保存</button></div></form>')
+                '<div class="form-actions">'
+                '<button type="button" id="clearDefaultsBtn" class="btn btn-ghost" style="width:auto;min-width:100px;margin-right:8px;padding:13px 18px">清空默认</button>'
+                '<button type="submit">保存</button></div></form>')
         self._send(page("记退款" if _is_refund else "记一笔", "", body, tab="add",
                         ledger_html=ledger_select(recs, ledger, attrs=' form="addForm"')))
 
