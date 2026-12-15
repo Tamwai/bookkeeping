@@ -6313,7 +6313,9 @@ var tagsInput=document.getElementById("tags"),tagsBox=document.getElementById("t
 if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.classList&&t.classList.contains("chip")){var v=t.getAttribute("data-v");var cur=tagsInput.value.split(/\\s+/).filter(Boolean);if(cur.indexOf(v)===-1){cur.push(v);tagsInput.value=cur.join(" ");syncFieldBtn("标签",tagsInput.value);}}});}
 // 手机端（<768px）：输入聚焦时隐藏保存条，失焦恢复；电脑/平板保存条常驻
 var _fab=document.querySelector('.form-actions');
-if(_fab&&window.matchMedia&&window.matchMedia('(max-width:767px)').matches){
+// 手机端：触摸屏设备（maxTouchPoints>0 或 ontouchstart）输入聚焦时隐藏保存条，失焦恢复；非触摸设备保存条常驻
+var _isTouch = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0) || (navigator.msMaxTouchPoints > 0);
+if(_fab && _isTouch){
 document.querySelectorAll('input,textarea,select').forEach(function(el){
 el.addEventListener('focus',function(){_fab.style.display='none';});
 el.addEventListener('blur',function(){_fab.style.display='';});});}
