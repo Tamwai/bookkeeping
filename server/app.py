@@ -2677,8 +2677,8 @@ a.small:hover { text-decoration: underline; }
 .acct-group { margin-top: 10px; }
 .acct-group-name { font-size: 13px; color: var(--muted); font-weight: 600; margin: 2px 0; }
 .cat-grp-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; margin-top: 10px; }
-.cat-grp-tab { padding: 7px 13px; border: 1px solid var(--line); border-radius: 999px; background: #fff; font-size: 14px; font-weight: 600; color: var(--ink); cursor: pointer; }
-.cat-grp-tab.on { background: var(--primary); border-color: var(--primary); color: #fff; }
+.cat-grp-tab { padding: 7px 13px; border: 1px solid var(--primary); border-radius: 999px; background: var(--primary); font-size: 14px; font-weight: 600; color: #fff; cursor: pointer; }
+.cat-grp-tab.on { background: var(--primary-dark); border-color: var(--primary-dark); color: #fff; }
 .cat-grp-block { display: inline-flex; flex-direction: column; }
 .cat-grp-body.chips { margin-top: 6px; max-width: 100%; }
 /* 可搜索下拉（商家、账户）：输入过滤，点选填入，也能自由输入新值 */
