@@ -6040,7 +6040,7 @@ else if(t==="收入"){INCCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+
 else if(t==="转账"){TRANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
 else{LOANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
 box.innerHTML=html;
-box.querySelectorAll(".cat-grp-head").forEach(function(el){el.addEventListener("click",function(){var b=el.parentNode.querySelector(".cat-grp-body");var show=b.style.display==="none";b.style.display=show?"":"none";el.classList.toggle("open",show);el.querySelector(".cat-grp-chev").textContent=show?"▾":"▸";});});
+box.querySelectorAll(".cat-grp-head").forEach(function(el){el.addEventListener("click",function(){var b=el.parentNode.querySelector(".cat-grp-body");var show=b.style.display==="none";box.querySelectorAll(".cat-grp-head.open").forEach(function(o){if(o!==el){o.classList.remove("open");o.parentNode.querySelector(".cat-grp-body").style.display="none";o.querySelector(".cat-grp-chev").textContent="▸";}});b.style.display=show?"":"none";el.classList.toggle("open",show);el.querySelector(".cat-grp-chev").textContent=show?"▾":"▸";});});
 box.querySelectorAll("[data-c2]").forEach(function(el){el.addEventListener("click",function(){document.getElementById("cat1").value=el.getAttribute("data-c1");document.getElementById("cat2").value=el.getAttribute("data-c2");document.getElementById("catPickBtn").textContent=el.getAttribute("data-c2");
 if(["借入","借出","还款","收款"].indexOf(el.getAttribute("data-c2"))!==-1)setType(el.getAttribute("data-c2"));
 sheet.style.display="none";});});}
