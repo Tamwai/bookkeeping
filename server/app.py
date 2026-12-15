@@ -4160,7 +4160,6 @@ class Handler(BaseHTTPRequestHandler):
         ledger = get("ledger", "") or ALL_LEDGERS
         rb = get("rb", "")
         _t = get("type", "")
-        _m = get("member", "")
         start = get("start", "")
         end = get("end", "")
         try:
@@ -4176,8 +4175,6 @@ class Handler(BaseHTTPRequestHandler):
                 rows = [r for r in rows if r.get("type", "") in ("借入", "借出", "还款", "收款")]
             else:
                 rows = [r for r in rows if r.get("type", "") == _t]
-        if _m:
-            rows = [r for r in rows if (r.get("member") or "") == _m]
         if start:
             rows = [r for r in rows if r.get("ts", "")[:10] >= start]
         if end:
@@ -4213,13 +4210,6 @@ class Handler(BaseHTTPRequestHandler):
                       + "".join(f'<option value="{t}"{" selected" if t == _t else ""}>{t}</option>'
                                 for t in ("借入", "借出", "还款", "收款"))
                       + '</optgroup>')
-        _mc = {}
-        for r in recs:
-            _mbr = r.get("member") or ""
-            if _mbr:
-                _mc[_mbr] = _mc.get(_mbr, 0) + 1
-        member_opts = "".join(f'<option value="{esc(m)}"{" selected" if m == _m else ""}>{esc(m)}</option>'
-                              for m, _n in sorted(_mc.items(), key=lambda kv: -kv[1]))
         rbopts = "".join(f'<option value="{v}"{" selected" if v == rb else ""}>{lbl}</option>'
                          for v, lbl in (("", "全部"), ("1", "待报销"), ("2", "已报销"), ("any", "报销相关")))
         _pages = (_total + _pagesz - 1) // _pagesz if _total else 1
@@ -4227,7 +4217,6 @@ class Handler(BaseHTTPRequestHandler):
             qs = []
             if q: qs.append(f'q={quote(q)}')
             if _t: qs.append(f'type={quote(_t)}')
-            if _m: qs.append(f'member={quote(_m)}')
             if start: qs.append(f'start={quote(start)}')
             if end: qs.append(f'end={quote(end)}')
             if ledger != ALL_LEDGERS: qs.append(f'ledger={quote(ledger)}')
@@ -4246,7 +4235,6 @@ class Handler(BaseHTTPRequestHandler):
         body = (f'<form method="get" action="/search"><div class="row"><div><label>搜关键词</label>'
                 f'<input name="q" value="{esc(q)}" placeholder="备注/商家/类别/使用人/账户/标签/金额"></div>'
                 f'<div><label>类型</label><select name="type"><option value="">全部</option>{type_opts}</select></div>'
-                f'<div><label>使用人</label><select name="member"><option value="">全部</option>{member_opts}</select></div>'
                 f'<div><label>起始</label><input type="date" name="start" value="{esc(start)}"></div>'
                 f'<div><label>截止</label><input type="date" name="end" value="{esc(end)}"></div>'
                 f'<input type="hidden" name="ledger" value="{esc(ledger)}">'
@@ -4255,7 +4243,7 @@ class Handler(BaseHTTPRequestHandler):
                 f"{_pg}" + table(rows, show_ledger=True))
         self._send(page("搜索", "", body, tab="month",
                         ledger_html=ledger_topbar("/search", recs, ledger,
-                                                  keep={"q": q, "rb": rb, "type": _t, "member": _m, "start": start, "end": end},
+                                                  keep={"q": q, "rb": rb, "type": _t, "start": start, "end": end},
                                                   allow_all=True)))
 
     # ---- 报销管理 ----
