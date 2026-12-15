@@ -4457,10 +4457,7 @@ class Handler(BaseHTTPRequestHandler):
                      + (f'<div class="cc-due" style="{"color:#dc2626;font-weight:700" if c.get("fee_alert") else ""}">'
                         f'{esc(c["fee_text"])}</div>' if c.get("fee_text") else '')
                      + '</div>')
-        body = (hero + '<p><a class="btn" href="/settings/accounts?from=cards">⚙ 账户设置</a></p>'
-                '<p class="grp-note">未还清且到期近的排前面，点卡片看该期账单明细，点卡片右上「设置」改该卡账单日/还款日/年费。'
-                '还款日标「推算」的是按银行免息期估的，在设置→账户管理里填真实还款日后以设置为准。</p>'
-                f'<div class="card-board">{rows}</div>')
+        body = hero + f'<div class="card-board">{rows}</div>'
         self._send(page("信用卡还款", "", body, tab="accounts"))
 
     def _accounts(self, recs, get):
@@ -4902,9 +4899,14 @@ class Handler(BaseHTTPRequestHandler):
                     f'{"取消隐藏账本" if _hidden else "隐藏这个账本"}</button></form>')
             _back_cards = ('<p><a class="btn" href="/cards">‹ 返回还款看板</a></p>'
                            if get("from", "") == "cards" else "")
+            _card_guide = (
+                '<p class="grp-note">还款看板指引：未还清且到期近的排前面，点卡片看该期账单明细，'
+                '点卡片右上「设置」改该卡账单日/还款日/年费。还款日标「推算」的是按银行免息期估的，'
+                '在设置→账户管理里填真实还款日后以设置为准。</p>'
+                if kind == "account" and get("from", "") == "cards" else "")
             return (_back_cards + f'<div class="add-card"><h3 style="display:flex!important">编辑'
                     f'{ENTITY_KINDS[kind]}：{esc(entity_label(e))}</h3>{warn}'
-                    f'{rename_form}{extra_form}{delete_form}</div>')
+                    f'{rename_form}{extra_form}{delete_form}</div>' + _card_guide)
 
         def add_form(sec, kind, placeholder, extra=""):
             return (f'<div class="grp-title">新增{ENTITY_KINDS[kind]}</div>'
