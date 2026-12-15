@@ -6525,7 +6525,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 f'<a class="btn btn-danger btn-sm" style="flex:1" href="/delete?id={uid}">删除</a>'
                 + (f'<a class="btn btn-ghost btn-sm" style="flex:1" href="/add?refund_of={uid}&ledger={quote(r["ledger"])}">退款</a>' if r["type"] == "支出" and not is_refund(r) else '')
                 + f'<a class="btn" style="flex:1;text-align:center" href="/edit?id={uid}">编辑</a>'
-                + f'<a class="btn btn-ghost btn-sm" style="flex:1" href="/add?type={quote(r["type"])}&amount={quote(str(r["amount"]))}&cat1={quote(r.get("cat1",""))}&cat2={quote(r.get("cat2",""))}&account={quote(r.get("account",""))}&account2={quote(r.get("account2","") or "")}&member={quote(r.get("member",""))}&merchant={quote(r.get("merchant",""))}&tags={quote(" ".join(r.get("tags") or []))}&note={quote(r.get("note",""))}&ledger={quote(r["ledger"])}">复制</a>'
+                + f'<a class="btn btn-ghost btn-sm" style="flex:1;text-align:center" href="/edit?id={uid}&copy=1">复制</a>'
                 f'<a class="btn btn-ghost btn-sm" style="flex:1" href="javascript:history.back()">返回</a></div>')
         self._send(page(r["type"], r["ledger"], body, tab="month"))
 
@@ -6535,12 +6535,13 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
         if not r:
             self._send(page("改一笔", "", '<div class="empty">找不到这笔记录</div>'))
             return
+        _is_copy = get("copy", "") == "1"
         extra = ""
-        # 仅支出且非退款记录可显示退款按钮
-        if r["type"] == "支出" and not is_refund(r):
+        # 复制模式：完整复用编辑表单，保存时走 /add 新建副本；不显示退款入口
+        if not _is_copy and r["type"] == "支出" and not is_refund(r):
             extra = (f'<p><a class="btn" href="/add?refund_of={esc(r["uuid"])}'
                      f'&ledger={quote(r["ledger"])}">为这笔记一笔退款</a></p>')
-        att = _render_attachments(r.get("attachments", []), detail=False, with_remove=True)
+        att = "" if _is_copy else _render_attachments(r.get("attachments", []), detail=False, with_remove=True)
         # 修改保存后回到来时的页面（列表/搜索/详情）；拿不到就回记录详情
         back = get("back", "")
         if not back:
@@ -6552,21 +6553,26 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                         back = _sp.path + (("?" + _sp.query) if _sp.query else "")
                 except Exception:
                     back = ""
-        body = (f'<form method="post" action="/edit" id="editForm" enctype="multipart/form-data">'
-                f'<input type="hidden" name="id" value="{esc(uid)}">'
+        _act = "/add" if _is_copy else "/edit"
+        _id_field = "" if _is_copy else f'<input type="hidden" name="id" value="{esc(uid)}">'
+        _title = "复制一笔" if _is_copy else "改一笔"
+        _btn = "保存副本" if _is_copy else "保存修改"
+        _foot = ('<div style="display:flex;gap:8px;margin-top:8px">'
+                 f'<a class="btn btn-danger btn-sm" style="flex:1;text-align:center" '
+                 f'href="/delete?id={esc(uid)}">删除这笔</a>'
+                 f'<a class="btn btn-ghost btn-sm" style="flex:1;text-align:center" '
+                 f'href="/record?id={esc(uid)}">返回详情</a></div>') if not _is_copy else ""
+        body = (f'<form method="post" action="{_act}" id="editForm" enctype="multipart/form-data">'
+                f'{_id_field}'
                 f'<input type="hidden" name="back" value="{esc(back)}">'
                 + extra
                 + self._form_fields(recs, r)
                 + att
-                + '<div class="form-row"><label>新增附件</label>'
-                '<input type="file" name="attach" multiple accept="image/*,.pdf"></div>'
-                '<div class="form-actions"><button type="submit">保存修改</button>'
-                '<div style="display:flex;gap:8px;margin-top:8px">'
-                f'<a class="btn btn-danger btn-sm" style="flex:1;text-align:center" '
-                f'href="/delete?id={esc(uid)}">删除这笔</a>'
-                f'<a class="btn btn-ghost btn-sm" style="flex:1;text-align:center" '
-                f'href="/record?id={esc(uid)}">返回详情</a></div></div></form>')
-        self._send(page("改一笔", "", body, tab="add",
+                + ('' if _is_copy else '<div class="form-row"><label>新增附件</label>'
+                '<input type="file" name="attach" multiple accept="image/*,.pdf"></div>')
+                + f'<div class="form-actions"><button type="submit">{_btn}</button>'
+                + _foot + '</div></form>')
+        self._send(page(_title, "", body, tab="add",
                         ledger_html=ledger_select(recs, r["ledger"], attrs=' form="editForm"')))
 
     def _delete(self, recs, get):
