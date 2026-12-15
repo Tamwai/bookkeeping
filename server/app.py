@@ -5034,7 +5034,7 @@ function toggleCardSort(){
                 + '</div></div></div>' \
                 + """<script>
 var _tn={orange:"橙红","soft-red":"柔和红",green:"清新绿","soft-green":"柔和绿",
-blue:"深海蓝","soft-blue":"柔和蓝",purple:"紫色",morandi:"莫兰迪",dark:"深色"};
+blue:"深海蓝","soft-blue":"柔和蓝",purple:"紫色",morandi:"浅灰绿",dark:"深色"};
 var _ct=document.getElementById("curThemeName");
 if(_ct)_ct.textContent=_tn[document.documentElement.dataset.theme||"orange"]||"";
 var _hm={"sec-theme":"theme","sec-ledgers":"ledgers","sec-accounts":"accounts","sec-cats":"cats",
@@ -5058,7 +5058,7 @@ if(_hm[_h])location.replace("/settings/"+_hm[_h]);
                       ("blue", "深海蓝", "linear-gradient(135deg,#3b82f6,#1e40af)"),
                       ("soft-blue", "柔和蓝", "linear-gradient(135deg,#52749b,#45688f)"),
                       ("purple", "紫色", "linear-gradient(135deg,#a855f7,#6d28d9)"),
-                      ("morandi", "莫兰迪", "linear-gradient(135deg,#b8c5bc,#8b9a8f)"),
+                      ("morandi", "浅灰绿", "linear-gradient(135deg,#b8c5bc,#8b9a8f)"),
                       ("dark", "深色", "linear-gradient(135deg,#374151,#111418)")]
             body = head + '<div class="grp-title">主题颜色</div><div class="list-card">' + "".join(
                 f'<button type="button" class="app-row theme-pick" data-theme="{t}">'
