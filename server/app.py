@@ -6380,8 +6380,20 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             extra = (f'<p><a class="btn" href="/add?refund_of={esc(r["uuid"])}'
                      f'&ledger={quote(r["ledger"])}">为这笔记一笔退款</a></p>')
         att = _render_attachments(r.get("attachments", []), detail=False, with_remove=True)
+        # 修改保存后回到来时的页面（列表/搜索/详情）；拿不到就回记录详情
+        back = get("back", "")
+        if not back:
+            _ref = self.headers.get("Referer") or ""
+            if _ref:
+                try:
+                    _sp = urlparse(_ref)
+                    if _sp.path.startswith("/"):
+                        back = _sp.path + (("?" + _sp.query) if _sp.query else "")
+                except Exception:
+                    back = ""
         body = (f'<form method="post" action="/edit" id="editForm" enctype="multipart/form-data">'
                 f'<input type="hidden" name="id" value="{esc(uid)}">'
+                f'<input type="hidden" name="back" value="{esc(back)}">'
                 + extra
                 + self._form_fields(recs, r)
                 + att
@@ -7022,7 +7034,14 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 "reimburse": 0, "refund_of": None, "source": "manual",
                 "updated_at": now_str(), "deleted": False})
         if u.path == "/edit":
-            self._redirect(f"/record?id={quote(rec['uuid'])}")
+            _bk = _g("back", "")
+            if _bk.startswith("/") and not _bk.startswith("//"):
+                from urllib.parse import unquote as _uq2
+                # 去掉 #片段 再安全编码，保证 Location 头是纯 ASCII
+                _bk = _bk.split("#", 1)[0]
+                self._redirect(quote(_uq2(_bk), safe="/?&=%:"))
+            else:
+                self._redirect(f"/record?id={quote(rec['uuid'])}")
         else:
             self._redirect(f"/month?ledger={quote(rec['ledger'])}&ym={rec['ts'][:7]}")
 
