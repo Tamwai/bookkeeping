@@ -5824,6 +5824,60 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
                     acct_count[a] = acct_count.get(a, 0) + 1
         accts = sorted(visible_accounts(recs), key=lambda a: (-acct_count.get(a, 0), a))
         accts = [[a, acct_count.get(a, 0)] for a in accts]
+        # 使用人全集（下拉 / 全部列表用）
+        members = sorted({x.get("member", "") for x in recs if x.get("member")}
+                         | set(CONFIG.get("members", [])))
+        if DEFAULT_MEMBER and DEFAULT_MEMBER not in members:
+            members = [DEFAULT_MEMBER] + members
+        # 按交易类型分别统计最近使用；借贷/转账的账户按 account / account2 两个位置分开取
+        member_recent = {t: [] for t in TYPES}
+        acct_recent = {t: {"account": [], "account2": []} for t in TYPES}
+        for _x in sorted(recs, key=lambda z: z.get("ts", ""), reverse=True):
+            _t = _x.get("type", "")
+            _m = _x.get("member") or ""
+            if _t in member_recent and _m and _m not in member_recent[_t]:
+                member_recent[_t].append(_m)
+            if _t in acct_recent:
+                for _pos in ("account", "account2"):
+                    _a = _x.get(_pos) or ""
+                    if _a and _a not in acct_recent[_t][_pos]:
+                        acct_recent[_t][_pos].append(_a)
+        # 该类型没用过的按全集顺序补齐，保证「全部」里能选到所有项
+        for _t in TYPES:
+            for _m in members:
+                if _m not in member_recent[_t]:
+                    member_recent[_t].append(_m)
+            for _pos in ("account", "account2"):
+                for _a, _ in accts:
+                    if _a not in acct_recent[_t][_pos]:
+                        acct_recent[_t][_pos].append(_a)
+        # 服务端预渲染各类型/各账户位置的前 7 个胶囊 HTML，JS 切换类型时直接替换
+        def _acct_chips_html(items, all_id):
+            return ("".join(f'<button type="button" class="chip cat-cell" data-v="{esc(a)}">{acct_badge(a)}{esc(a)}</button>'
+                            for a in items[:7])
+                    + f'<button type="button" class="chip cat-cell" id="{all_id}">全部</button>')
+        acct_chips_by_type = {}
+        for _t in TYPES:
+            acct_chips_by_type[_t] = {}
+            for _pos in ("account", "account2"):
+                _ys = [a for a in acct_recent[_t][_pos] if acct_group(a) == "应收应付"]
+                _normal = [a for a in acct_recent[_t][_pos] if acct_group(a) != "应收应付"]
+                acct_chips_by_type[_t][_pos] = {
+                    "ys": _acct_chips_html(_ys, "ysAllBtn"),
+                    "normal": _acct_chips_html(_normal, "acctAllBtn"),
+                }
+        member_chips_by_type = {
+            _t: ("".join(f'<button type="button" class="chip cat-cell" data-v="{esc(m)}">{esc(m)}</button>'
+                         for m in member_recent[_t][:7])
+                 + '<button type="button" class="chip cat-cell" id="memberAllBtn">全部</button>')
+            for _t in TYPES
+        }
+        # 成员「全部」Sheet：列表按当前类型的最近使用排序，搜索过滤
+        member_all_by_type = {
+            _t: "".join(f'<button type="button" class="chip cat-cell" data-v="{esc(m)}">{esc(m)}</button>'
+                        for m in member_recent[_t])
+            for _t in TYPES
+        }
         _defaults = {}
         for _t in TYPES:
             _l = max((x for x in recs if x["type"] == _t), key=lambda x: x["ts"], default=None)
@@ -5831,7 +5885,12 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
         cat_js = ('<script>var CATDEFAULTS=' + json.dumps(_defaults, ensure_ascii=False) + ';var YSACCTS=' + json.dumps(sorted(a for a, g in CONFIG.get('account_groups', {}).items() if g == '应收应付'), ensure_ascii=False) + ';var INCCATS=' + json.dumps(CONFIG.get('categories',{}).get('income',[]), ensure_ascii=False) + ';var TRANCATS=' + json.dumps(CONFIG.get('categories',{}).get('transfer',['账户互转']), ensure_ascii=False) + ';var LOANCATS=' + json.dumps(CONFIG.get('categories',{}).get('loan',['借入','借出','还款','收款']), ensure_ascii=False) + ';var CATMAP=' + json.dumps(cat_map, ensure_ascii=False) +
                   ';var ALLCATS2=' + json.dumps(cats2, ensure_ascii=False) +
                   ';var MERCHANTS=' + json.dumps(merchants, ensure_ascii=False) +
-                  ';var ACCTS=' + json.dumps(accts, ensure_ascii=False) + ';' +
+                  ';var ACCTS=' + json.dumps(accts, ensure_ascii=False) +
+                  ';var ACCT_CHIPS_BY_TYPE=' + json.dumps(acct_chips_by_type, ensure_ascii=False) +
+                  ';var MEMBER_CHIPS_BY_TYPE=' + json.dumps(member_chips_by_type, ensure_ascii=False) +
+                  ';var MEMBER_ALL_BY_TYPE=' + json.dumps(member_all_by_type, ensure_ascii=False) +
+                  ';var ACCT_RECENT=' + json.dumps(acct_recent, ensure_ascii=False) +
+                  ';var MEMBER_RECENT=' + json.dumps(member_recent, ensure_ascii=False) + ';' +
                   """
 var c1=document.getElementById("cat1"),c2=document.getElementById("cat2"),dl=document.getElementById("cats2");
 function escHtml(v){return v.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
@@ -5845,21 +5904,45 @@ var _c1chips=document.getElementById("cats1chips");if(_c1chips)_c1chips.addEvent
 var _c2chips=document.getElementById("cats2chips");if(_c2chips)_c2chips.addEventListener("click",function(ev){var t=ev.target;if(t.classList&&t.classList.contains("chip")){c2.value=t.getAttribute("data-v");markChips(this,c2.value);}});
 // 账户 chips：点哪个账户，就填到最后点过的账户输入框（默认填账户1）
 var lastAcct=document.getElementById("account");
-["account","account2"].forEach(function(id){var el=document.getElementById(id);if(el){el.addEventListener("focus",function(){lastAcct=el;});}});
+["account","account2"].forEach(function(id){var el=document.getElementById(id);if(el){el.addEventListener("focus",function(){if(lastAcct!==el){lastAcct=el;renderChipsForType();}});}});
 var acctBox=document.getElementById("acctChips");
-if(acctBox){acctBox.addEventListener("click",function(ev){var t=ev.target.closest?ev.target.closest(".chip"):ev.target;if(t&&t.getAttribute("data-v")){lastAcct.value=t.getAttribute("data-v");syncFieldBtn(lastAcct.id==="account2"?"账户2":"账户",lastAcct.value);var sh=document.getElementById("acctSheet");if(sh)sh.style.display="none";markChips(acctBox,lastAcct.value);}});}
+if(acctBox){acctBox.addEventListener("click",function(ev){var t=ev.target.closest?ev.target.closest(".chip"):ev.target;
+if(t&&(t.id==="acctAllBtn"||t.id==="ysAllBtn")){filterAcctChips();var sh0=document.getElementById("acctSheet");if(sh0)sh0.style.display="block";return;}
+if(t&&t.getAttribute("data-v")){lastAcct.value=t.getAttribute("data-v");syncFieldBtn(lastAcct.id==="account2"?"账户2":"账户",lastAcct.value);var sh=document.getElementById("acctSheet");if(sh)sh.style.display="none";markChips(acctBox,lastAcct.value);}});}
 markChips(document.getElementById("cats1chips"),c1.value);
 if(acctBox){markChips(acctBox,lastAcct.value);}
 refreshCat2(false);
+// 账户/使用人胶囊按「当前交易类型 + 当前账户位置」的最近使用重排
+function renderChipsForType(){
+  var t=document.getElementById("typeSel").value;
+  var single=(t==="支出"||t==="收入");
+  if(single){var a0=document.getElementById("account");if(a0)lastAcct=a0;}
+  var pos=single?"account":((lastAcct&&lastAcct.id==="account2")?"account2":"account");
+  var ad=(ACCT_CHIPS_BY_TYPE[t]||{})[pos]||ACCT_CHIPS_BY_TYPE["支出"][pos];
+  var yc=document.getElementById("ysChips"),nc=document.getElementById("normalChips");
+  if(yc&&ad)yc.innerHTML=ad.ys;
+  if(nc&&ad)nc.innerHTML=ad.normal;
+  var mb=document.getElementById("memberChips"),md=MEMBER_CHIPS_BY_TYPE[t]||MEMBER_CHIPS_BY_TYPE["支出"];
+  if(mb&&md)mb.innerHTML=md;
+  var ml=document.getElementById("memberAllList"),ma=MEMBER_ALL_BY_TYPE[t]||MEMBER_ALL_BY_TYPE["支出"];
+  if(ml&&ma)ml.innerHTML=ma;
+  if(window.filterAcctChips)filterAcctChips();
+}
 function filterAcctChips(){var _t=document.getElementById("typeSel").value;var _isYS=(_t==="借入"||_t==="收款")?1:((_t==="借出"||_t==="还款")?2:0);var _target=(lastAcct&&lastAcct.id==="account2")?2:1;var _showYS=_isYS&&_target===_isYS;var yc=document.getElementById("ysChips"),nc=document.getElementById("normalChips");if(yc)yc.style.display=_showYS?"flex":"none";if(nc)nc.style.display=_showYS?"none":"flex";var t=document.getElementById("typeSel").value;var isYS=(t==="借入"||t==="收款")?1:((t==="借出"||t==="还款")?2:0);var target=(lastAcct&&lastAcct.id==="account2")?2:1;document.querySelectorAll("#acctChips .chip[data-v],#acctAllList .chip[data-v]").forEach(function(b){var v=b.getAttribute("data-v");var show=true;if(isYS&&target===isYS)show=YSACCTS.indexOf(v)!==-1;if(isYS&&target!==isYS)show=YSACCTS.indexOf(v)===-1;b.style.display=show?"":"none";});}
-document.querySelectorAll(".field-tab").forEach(function(b){b.addEventListener("click",function(){setTimeout(filterAcctChips,50);});});
+document.querySelectorAll(".field-tab").forEach(function(b){b.addEventListener("click",function(){setTimeout(renderChipsForType,50);});});
 var db=document.querySelector(".field-tab[data-f=日期]");if(db)db.addEventListener("click",function(){var ti=document.getElementById("tsInput");if(ti){ti.style.display="";ti.focus();if(ti.showPicker)ti.showPicker();}});
 var msh=document.getElementById("merchSheet");if(msh)msh.addEventListener("click",function(e){if(e.target===msh)msh.style.display="none";});
 var mal=document.getElementById("merchAllList");if(mal)mal.addEventListener("click",function(e){var t=e.target;if(t.getAttribute&&t.getAttribute("data-v")){var mi=document.getElementById("merchant");mi.value=t.getAttribute("data-v");syncFieldBtn("商家",mi.value);document.getElementById("merchSheet").style.display="none";}});
 var mab=document.getElementById("merchAllBtn");if(mab)mab.addEventListener("click",function(){document.getElementById("merchSheet").style.display="block";});
 var msc=document.getElementById("merchSheetClose");if(msc)msc.addEventListener("click",function(){document.getElementById("merchSheet").style.display="none";});
 var ms=document.getElementById("merchSearch");if(ms)ms.addEventListener("input",function(){document.querySelectorAll("#merchAllList .chip").forEach(function(b){b.style.display=(b.textContent.indexOf(ms.value)!==-1)?"":"none";});});
-var mc=document.getElementById("memberChips");if(mc)mc.addEventListener("click",function(e){var t=e.target;if(t.getAttribute&&t.getAttribute("data-v")){var sel=document.querySelector("select[name=member]");sel.value=t.getAttribute("data-v");syncFieldBtn("成员",sel.value);}});
+var mc=document.getElementById("memberChips");if(mc)mc.addEventListener("click",function(e){var t=e.target;
+if(t&&t.id==="memberAllBtn"){var sh=document.getElementById("memberSheet");if(sh)sh.style.display="block";return;}
+if(t&&t.getAttribute&&t.getAttribute("data-v")){var sel=document.querySelector("select[name=member]");if(sel){sel.value=t.getAttribute("data-v");syncFieldBtn("成员",sel.value);markChips(mc,sel.value);}var sh2=document.getElementById("memberSheet");if(sh2)sh2.style.display="none";}});
+var mball=document.getElementById("memberAllList");if(mball)mball.addEventListener("click",function(e){var t=e.target;if(t&&t.getAttribute&&t.getAttribute("data-v")){var sel=document.querySelector("select[name=member]");if(sel){sel.value=t.getAttribute("data-v");syncFieldBtn("成员",sel.value);markChips(document.getElementById("memberChips"),sel.value);}var sh=document.getElementById("memberSheet");if(sh)sh.style.display="none";}});
+var msc2=document.getElementById("memberSheetClose");if(msc2)msc2.addEventListener("click",function(){var sh=document.getElementById("memberSheet");if(sh)sh.style.display="none";});
+var msh2=document.getElementById("memberSheet");if(msh2)msh2.addEventListener("click",function(e){if(e.target===msh2)msh2.style.display="none";});
+var mbs=document.getElementById("memberSearch");if(mbs)mbs.addEventListener("input",function(){document.querySelectorAll("#memberAllList .chip").forEach(function(b){b.style.display=(b.textContent.indexOf(mbs.value)!==-1)?"":"none";});});
 function syncFieldBtn(f,val){var b=document.querySelector(".field-tab[data-f="+f+"]");if(b){b.textContent=val||f;b.classList.toggle("on",!!val);}}
 var _mer=document.getElementById("merchant");if(_mer)_mer.addEventListener("input",function(){syncFieldBtn("商家",_mer.value);});
 var _mem=document.querySelector("select[name=member]");if(_mem)_mem.addEventListener("change",function(){syncFieldBtn("成员",_mem.value);});
@@ -5879,8 +5962,6 @@ document.querySelector("select[name=reimburse]").value=v;
 rbc.querySelectorAll(".chip").forEach(function(b){b.classList.toggle("on",b===t);});
 var rb=document.querySelector(".field-tab[data-f=报销]");
 if(rb){rb.textContent=t.textContent;rb.classList.toggle("on",v!=="0");}});
-var aab=document.getElementById("acctAllBtn");if(aab)aab.addEventListener("click",function(){filterAcctChips();document.getElementById("acctSheet").style.display="block";});
-var yab=document.getElementById("ysAllBtn");if(yab)yab.addEventListener("click",function(){filterAcctChips();document.getElementById("acctSheet").style.display="block";});
 var ase=document.getElementById("acctSearch");if(ase)ase.addEventListener("input",function(){document.querySelectorAll("#acctAllList .chip").forEach(function(b){var v=b.getAttribute("data-v")||"";b.style.display=(v.indexOf(ase.value)!==-1)?"":"none";});});
 var asc=document.getElementById("acctSheetClose");if(asc)asc.addEventListener("click",function(){document.getElementById("acctSheet").style.display="none";});
 var asheet=document.getElementById("acctSheet");if(asheet)asheet.addEventListener("click",function(e){if(e.target===asheet)asheet.style.display="none";});
@@ -5915,6 +5996,7 @@ if(IS_EDIT){catByType[document.getElementById("typeSel").value]=[document.getEle
 function setType(t){var prev=document.getElementById("typeSel").value;
 catByType[prev]=[document.getElementById("cat1").value,document.getElementById("cat2").value,document.getElementById("account").value,document.getElementById("account2").value];
 document.getElementById("typeSel").value=t;
+if(window.renderChipsForType)renderChipsForType();
 if(!catByType[t]&&CATDEFAULTS[t])catByType[t]=CATDEFAULTS[t].slice();if(["借入","借出","还款","收款"].indexOf(t)!==-1&&catByType[t])catByType[t][1]=t;
 if(catByType[t]){if(catByType[t][2]){document.getElementById("account").value=catByType[t][2];syncFieldBtn("账户",catByType[t][2]);}if(catByType[t][3]){document.getElementById("account2").value=catByType[t][3];syncFieldBtn("账户2",catByType[t][3]);}document.getElementById("cat1").value=catByType[t][0];document.getElementById("cat2").value=catByType[t][1];var pb=document.getElementById("catPickBtn");if(pb)pb.textContent=catByType[t][1]||"选择类别";}
 if(window._cat2Items!==undefined){var _cl=(t==="收入")?INCCATS:((t==="转账")?TRANCATS:((["借入","借出","还款","收款"].indexOf(t)!==-1)?[t]:ALLCATS2));window._cat2Items=_cl.map(function(k){return [k,0];});}
@@ -6015,20 +6097,12 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                     _ys_recent.append(_a)
             if len(_ys_recent) >= 7:
                 break
-        acct_chips = ('<div class="chips" id="ysChips" style="display:none">' + "".join(
-            f'<button type="button" class="chip cat-cell" data-v="{esc(a)}">{acct_badge(a)}{esc(a)}</button>' for a in _ys_recent[:7])
-            + '<button type="button" class="chip cat-cell" id="ysAllBtn">全部</button></div>'
-            '<div class="chips" id="normalChips">' + "".join(
-            f'<button type="button" class="chip cat-cell" data-v="{esc(a)}">{acct_badge(a)}{esc(a)}</button>' for a in _recent_accts[:7])
-            + '<button type="button" class="chip cat-cell" id="acctAllBtn">全部</button></div>'
+        acct_chips = ('<div class="chips" id="ysChips" style="display:none"></div>'
+            '<div class="chips" id="normalChips"></div>'
             + '<div id="acctSheet" class="sheet" style="display:none"><div class="sheet-box"><div class="sheet-head"><button type="button" id="acctSheetClose">∨</button><b>选择账户</b><input id="acctSearch" placeholder="搜索"></div><div id="acctAllList">' + "".join(
             f'<div class="acct-group"><div class="acct-group-name">{g}</div><div class="chips">'
             + "".join(f'<button type="button" class="chip" data-v="{esc(a)}">{acct_badge(a)}{esc(a)}</button>' for a in grouped[g])
             + "</div></div>" for g in acct_groups if grouped[g]) + '</div><div class="sheet-foot"><a href="/settings/accounts">＋添加账户</a></div></div></div>')
-        members = sorted({x.get("member", "") for x in recs if x.get("member")}
-                         | set(CONFIG.get("members", [])))
-        if DEFAULT_MEMBER and DEFAULT_MEMBER not in members:
-            members = [DEFAULT_MEMBER] + members
         dl = lambda name, vals: ('<datalist id="%s">%s</datalist>' %
                                  (name, "".join(f"<option>{esc(v)}</option>" for v in vals)))
         topts = "".join(f'<option{" selected" if t == r.get("type", "支出") else ""}>{t}</option>'
@@ -6084,7 +6158,8 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 '</div></div>'
                 '<details class="card" id="fieldMore" open><summary style="display:none"></summary><div class="grid2">'
                 f'<div id="fieldMerchant" style="display:none"><label>商家</label><div class="combo"><input id="merchant" name="merchant" value="{esc(r.get("merchant", ""))}" autocomplete="off" placeholder="输入搜以前的商家，或直接填新的"><div class="combo-list" id="merchantList"></div></div></div>'
-                f'<div id="fieldMember" style="display:none"><select name="member" style="display:none">{mopts}</select><div class="chips" id="memberChips">' + "".join(f'<button type="button" class="chip cat-cell" data-v="{esc(m)}">{esc(m)}</button>' for m in members[:7]) + '</div></div>'
+                f'<div id="fieldMember" style="display:none"><select name="member" style="display:none">{mopts}</select><div class="chips" id="memberChips"></div>'
+                '<div id="memberSheet" class="sheet" style="display:none"><div class="sheet-box"><div class="sheet-head"><button type="button" id="memberSheetClose">∨</button><b>选择使用人</b><input id="memberSearch" placeholder="搜索"><a class="btn" href="/settings/members">管理</a></div><div class="chips" id="memberAllList"></div></div></div></div>'
                 f'<div class="full" id="merchantChipsWrap" style="display:none"><div class="chips" id="merchantChips">{merch_chips}</div>{merch_sheet}</div>'
                 f'<div class="full" id="fieldTags" style="display:none"><label>标签（多个用空格隔开）</label><input id="tags" name="tags" value="{esc(" ".join(r.get("tags") or []))}" placeholder="比如：日常 旅游" autocomplete="off"></div>'
                 f'<div class="full" id="tagsChipsWrap" style="display:none"><div class="chips" id="tagsChips">{tags_chips}</div></div>'
