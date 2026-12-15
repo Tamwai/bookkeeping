@@ -2547,11 +2547,11 @@ h3 { font-size: 15px; margin: 0 0 10px; color: var(--ink); }
 .tab-add .plus { display: inline-flex; align-items: center; justify-content: center;
       width: 56px; height: 56px; margin-top: -22px; border-radius: 50%;
       background: var(--grad); color: #fff; font-size: 32px; font-weight: 400; line-height: 1;
-      box-shadow: 0 4px 14px rgba(255,87,34,.45); }
-.tab-add.cur .plus { box-shadow: 0 4px 18px rgba(255,87,34,.6); }
+      box-shadow: 0 4px 14px var(--shadow-glow, rgba(255,87,34,.45)); }
+.tab-add.cur .plus { box-shadow: 0 4px 18px var(--shadow-glow, rgba(255,87,34,.6)); }
 /* 橙色渐变大卡：本月支出、账户净资产 */
 .hero { background: var(--grad); color: #fff; border: none; border-radius: var(--radius);
-       padding: 20px 22px; margin: 14px 0; box-shadow: 0 4px 16px rgba(255,87,34,.28); }
+       padding: 20px 22px; margin: 14px 0; box-shadow: 0 4px 16px var(--shadow-glow, rgba(255,87,34,.28)); }
 .hero .k { font-size: 14px; color: rgba(255,255,255,.85); }
 .hero .big { font-size: 44px; font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; }
 .hero .sub { font-size: 14px; color: rgba(255,255,255,.9); margin-top: 6px; }
@@ -2778,14 +2778,14 @@ label{font-size:13px;color:var(--muted)}
 
 /* ===== 主题配色（设置页切换，localStorage 记住） ===== */
 html[data-theme="green"]{--primary:#16a34a;--primary-dark:#15803d;--orange:#16a34a;
-  --grad:linear-gradient(135deg,#22c55e,#0d9488);--bg:#f2f7f3}
+  --grad:linear-gradient(135deg,#22c55e,#0d9488);--bg:#f2f7f3;--shadow-glow:rgba(22,163,74,.45);--tab-active-bg:rgba(22,163,74,.1)}
 html[data-theme="blue"]{--primary:#2563eb;--primary-dark:#1d4ed8;--orange:#2563eb;
-  --grad:linear-gradient(135deg,#3b82f6,#1e40af);--bg:#f2f5fb}
+  --grad:linear-gradient(135deg,#3b82f6,#1e40af);--bg:#f2f5fb;--shadow-glow:rgba(37,99,235,.45);--tab-active-bg:rgba(37,99,235,.1)}
 html[data-theme="purple"]{--primary:#7c3aed;--primary-dark:#6d28d9;--orange:#7c3aed;
-  --grad:linear-gradient(135deg,#a855f7,#6d28d9);--bg:#f6f3fc}
+  --grad:linear-gradient(135deg,#a855f7,#6d28d9);--bg:#f6f3fc;--shadow-glow:rgba(124,58,237,.45);--tab-active-bg:rgba(124,58,237,.1)}
 html[data-theme="dark"]{--primary:#fb923c;--primary-dark:#f97316;--orange:#fb923c;
   --grad:linear-gradient(135deg,#ea580c,#9a3412);--bg:#111418;--card:#1c2128;--ink:#e5e7eb;
-  --muted:#9ca3af;--line:#2b323c;--shadow:0 1px 2px rgba(0,0,0,.4),0 2px 8px rgba(0,0,0,.35)}
+  --muted:#9ca3af;--line:#2b323c;--shadow:0 1px 2px rgba(0,0,0,.4),0 2px 8px rgba(0,0,0,.35);--shadow-glow:rgba(251,146,60,.3);--tab-active-bg:rgba(251,146,60,.15)}
 html[data-theme="dark"] input,html[data-theme="dark"] select,html[data-theme="dark"] textarea,
 html[data-theme="dark"] .chip,html[data-theme="dark"] .cat-cell,html[data-theme="dark"] .sheet-box,
 html[data-theme="dark"] .combo-list,html[data-theme="dark"] .tabbar{background:var(--card);color:var(--ink)}
@@ -2967,7 +2967,7 @@ body>*{animation:pagein .18s ease-out}
   .tabbar-in{max-width:none;flex-direction:column;align-items:stretch;gap:4px;padding:8px 6px}
   .tab{flex:none;padding:10px 2px;border-radius:12px}
   .tab svg{width:24px;height:24px}
-  .tab.cur{background:rgba(255,87,34,.10)}
+  .tab.cur{background:var(--tab-active-bg, rgba(255,87,34,.10))}
   .tab.cur::after{display:none}
   .tab-add{flex:none;padding:2px 0}
   .tab-add .plus{width:42px;height:42px;margin:2px auto;font-size:26px}
@@ -3029,7 +3029,7 @@ button.app-row{width:100%;border:none;border-bottom:1px solid var(--line);border
 button.app-row:last-child{border-bottom:none}
 button.app-row:hover{background:var(--card)}
 .set-hero{background:var(--grad);color:#fff;border-radius:18px;padding:18px;margin:10px 0 4px;
-  box-shadow:0 4px 16px rgba(255,87,34,.28)}
+  box-shadow:0 4px 16px var(--shadow-glow, rgba(255,87,34,.28))}
 .set-hero .big{font-size:21px;font-weight:700}
 .set-hero .sub{font-size:13.5px;color:rgba(255,255,255,.88);margin-top:3px}
 @media (min-width:900px){.set-groups{display:grid;grid-template-columns:1fr 1fr;column-gap:18px;align-items:start}}
@@ -6030,10 +6030,11 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             _orig = next((x for x in recs if x["uuid"] == _rf), None)
             if _orig and _orig["type"] == "支出" and not is_refund(_orig):
                 _is_refund = True
-                ledger = _orig.get("ledger", ledger)
+                ledger = _orig.get("ledger", ledger) or default_ledger()
                 _note = _orig.get("note", "")
+                _amount = _orig.get("amount", "")
                 pre = {"type": "支出", "refund_of": _rf,
-                       "amount": _orig.get("amount", ""),
+                       "amount": "",
                        "cat1": _orig.get("cat1", ""), "cat2": _orig.get("cat2", ""),
                        "account": _orig.get("account", ""), "member": _orig.get("member", DEFAULT_MEMBER),
                        "merchant": _orig.get("merchant", ""), "tags": _orig.get("tags") or [],
@@ -6088,6 +6089,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             self._send(page("改一笔", "", '<div class="empty">找不到这笔记录</div>'))
             return
         extra = ""
+        # 仅支出且非退款记录可显示退款按钮
         if r["type"] == "支出" and not is_refund(r):
             extra = (f'<p><a class="btn" href="/add?refund_of={esc(r["uuid"])}'
                      f'&ledger={quote(r["ledger"])}">为这笔记一笔退款</a></p>')
