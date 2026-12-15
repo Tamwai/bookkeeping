@@ -3608,6 +3608,11 @@ class Handler(BaseHTTPRequestHandler):
         inc = sum(float(r["amount"]) for r in rows if r["type"] == "收入")
         other_in = sum(float(r["amount"]) for r in rows if r["type"] in ("收款", "借入"))
         other_out = sum(float(r["amount"]) for r in rows if r["type"] in ("借出", "还款"))
+        # 「还款」口径：除借贷还款（type=还款）外，转账进入信用卡账户的也算还信用卡
+        _cc_accts = {a for a, g in CONFIG.get("account_groups", {}).items() if g == "信用卡"}
+        other_out += sum(float(r["amount"]) for r in rows
+                         if r["type"] == "转账"
+                         and (r.get("account2") or "") in _cc_accts)
         body = (f'<form method="get" action="/month">'
                 f'<input type="hidden" name="ledger" value="{esc(ledger)}">'
                 f'<div class="stats-filter"><select name="ym" aria-label="月份">'
