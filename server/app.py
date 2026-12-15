@@ -1820,7 +1820,7 @@ def parse_tags(s):
 
 
 def months_of(recs):
-    return sorted({r["ts"][:7] for r in recs}, reverse=True)
+    return sorted({r["ts"][:7] for r in recs if r.get("ts") and len(r["ts"]) >= 7}, reverse=True)
 
 
 def parse_dt(s):
@@ -3920,6 +3920,8 @@ class Handler(BaseHTTPRequestHandler):
             ym = months_of(lrecs)[0] if lrecs else ""
         by_month = {}
         for r in lrecs:
+            if not r.get("ts") or len(r["ts"]) < 7:
+                continue  # 防御：时间戳为空/异常的记录不进月度统计
             m = r["ts"][:7]
             e = by_month.setdefault(m, [0.0, 0.0])
             if r["type"] == "支出":
@@ -3929,6 +3931,7 @@ class Handler(BaseHTTPRequestHandler):
         _cat1_total = {}
         _cat1_sub = {}  # cat1 -> {cat2 -> amount}
         _sorted_c1 = []
+        cat_rows_html = ""
         for r in lrecs:
             if r["ts"].startswith(ym) and r["type"] == "支出":
                 if _cat1_filter and r.get("cat1") != _cat1_filter:
@@ -3944,6 +3947,15 @@ class Handler(BaseHTTPRequestHandler):
         cat_total = sum(_cat1_total.values()) or 1.0
         cat_max = max(_cat1_total.values()) if _cat1_total else 0.0
         _sorted_c1 = sorted(_cat1_total.items(), key=lambda kv: -kv[1])
+        _pal = ["#f97316", "#14b8a6", "#3b82f6", "#a855f7", "#ec4899", "#eab308", "#22c55e", "#64748b"]
+        def _dot(s, _cache={}):
+            """按类别名稳定取色：同一类别每次渲染颜色一致。"""
+            if not s:
+                return _pal[0]
+            if s not in _cache:
+                import hashlib as _hl
+                _cache[s] = _pal[int(_hl.md5(s.encode("utf-8")).hexdigest(), 16) % len(_pal)]
+            return _cache[s]
         for _i, (_c1, _tot) in enumerate(_sorted_c1):
             _open = " open" if _i == 0 else ""
             _pc1 = _tot / cat_total * 100
@@ -4186,6 +4198,7 @@ class Handler(BaseHTTPRequestHandler):
             cat_toggle_js = f"""
 <script>
 (function(){{
+  function money(x){{var v=parseFloat(x);if(isNaN(v))v=0;if(Math.abs(v)<0.005)v=0;return v.toFixed(2);}}
   var CAT1 = {json.dumps(_cat1_js, ensure_ascii=False)};
   var CAT2_BY_C1 = {json.dumps(_cat2_by_cat1, ensure_ascii=False)};
   var CTOT = {_ctot};
@@ -4202,7 +4215,7 @@ class Handler(BaseHTTPRequestHandler):
         return '<div class="hbar"><div class="top"><span style="display:inline-flex;align-items:center;gap:6px">'
           + '<i style="width:8px;height:8px;border-radius:50%;background:'+PAL[i%PAL.length]+'"></i>'
           + '<a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'" style="text-decoration:none;color:inherit">'+d[0]+'</a>'
-          + '</span><span class="v">¥{money(d[1])}</span><span class="muted">'+pc+'%</span></div>'
+          + '</span><span class="v">¥'+money(d[1])+'</span><span class="muted">'+pc+'%</span></div>'
           + '<div class="bar-wrap"><div class="bar exp" style="width:'+(d[1]/maxV*100).toFixed(1)+'%;background:'+PAL[i%PAL.length]+'"></div></div></div>';
       }}).join("");
   }}
@@ -4213,7 +4226,7 @@ class Handler(BaseHTTPRequestHandler):
       segs+=PAL[i%PAL.length]+" "+acc.toFixed(2)+"% "+(acc+pc).toFixed(2)+"%";
       acc+=pc;
       leg+='<div><i style="background:'+PAL[i%PAL.length]+'"></i><a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'" style="text-decoration:none;color:inherit">'+d[0]+'</a>'
-        +'<span class="v">¥{money(d[1])}</span><span class="pc">'+pc.toFixed(1)+'%</span></div>';
+        +'<span class="v">¥'+money(d[1])+'</span><span class="pc">'+pc.toFixed(1)+'%</span></div>';
     }});
     document.querySelector('.donut').style.background='conic-gradient('+segs+')';
     document.querySelector('.donut-legend').innerHTML=leg;
@@ -4244,7 +4257,7 @@ class Handler(BaseHTTPRequestHandler):
   if(isBig){{ renderBars(CAT1, '大类金额'); }}
 }})();
 </script>
-""".format(ledger=ledger, ym=ym)
+"""  # 已用 f-string 插值 {ledger}/{ym}，不再需要 .format()
 
         body += cat_toggle_js
         self._send(page("统计", "", body, tab="stats",
