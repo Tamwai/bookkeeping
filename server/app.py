@@ -4108,15 +4108,17 @@ class Handler(BaseHTTPRequestHandler):
                         _bal[_a] = _bal.get(_a, 0.0) - _amt
         _ignore = set(CONFIG.get("ignore_balance", []))
         _pos = sorted(((a, v) for a, v in _bal.items() if v > 0 and a not in _ignore),
-                      key=lambda kv: -kv[1])[:8]
-        if _pos:
-            _bmax = _pos[0][1]
+                      key=lambda kv: -kv[1])
+        _show = _pos[:8]
+        if _show:
+            _bmax = _show[0][1]
             _rows = "".join(
                 f'<div class="hbar"><div class="top">{acct_badge(a)}<span>{esc(a)}</span>'
                 f'<span class="v">¥{money(v)}</span></div>'
                 f'<div class="bar-wrap"><div class="bar" style="width:{v / _bmax * 100:.1f}%;'
-                f'background:{acct_color(a)}"></div></div></div>' for a, v in _pos)
-            bal_chart = f'<div class="chart-card"><h3>账户余额分布（正余额前 8）</h3>{_rows}</div>'
+                f'background:{acct_color(a)}"></div></div></div>' for a, v in _show)
+            _title = "账户余额分布" + ("（正余额前 8）" if len(_pos) > 8 else "")
+            bal_chart = f'<div class="chart-card"><h3>{_title}</h3>{_rows}</div>'
         else:
             bal_chart = '<div class="chart-card"><h3>账户余额分布</h3><div class="empty">没有正余额账户</div></div>'
         try:
