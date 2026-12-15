@@ -4405,6 +4405,8 @@ class Handler(BaseHTTPRequestHandler):
             c["fee_eff"] = None  # 下一次年费到期 YYYY-MM，年费排序用
             mode = rule.get("mode", "")
             if not mode:
+                c["fee_bucket"], c["fee_remain_n"] = 2, 0
+                c["fee_months_left"] = None
                 continue
             em = fee_due_month(rule)
             eff = None
@@ -4447,6 +4449,23 @@ class Handler(BaseHTTPRequestHandler):
                                  + (" · 已达标" if met else f" · 还差 ¥{money(need - spent_amt)}"))
                 c["fee_alert"] = (not met and months_left is not None and months_left <= 3)
             c["fee_months_left"] = months_left
+            # 年费排序档位（主人定的顺序）：
+            #   0 还没达标（仍有年费没达标）
+            #   1 已达标（年费达标）
+            #   2 未获取到（没设年费规则）
+            #   3 已还完（年费无条件免/不免，或积分无法判断）
+            _fm = rule.get("mode", "")
+            if mode == "count" and need:
+                c["fee_bucket"], c["fee_remain_n"] = (1, 0) if n >= need else (0, int(need) - n)
+            elif mode == "amount" and need:
+                _fee_gap_amt = float(need) - spent_amt
+                c["fee_bucket"], c["fee_remain_n"] = (1, 0) if spent_amt >= need else (0, _fee_gap_amt)
+            elif mode in ("free", "none", "points"):
+                c["fee_bucket"], c["fee_remain_n"] = (3, 0)
+            elif not mode:
+                c["fee_bucket"], c["fee_remain_n"] = (2, 0)
+            else:
+                c["fee_bucket"], c["fee_remain_n"] = (2, 0)
         def sort_key(c):
             if c["remain"] > 0:
                 grp = 0
@@ -4515,7 +4534,10 @@ class Handler(BaseHTTPRequestHandler):
             _fee_d = _fee_eff + "-01" if _fee_eff else ""
             rows += (f'<div class="cc-card" data-grp="{grp_of(c)}" '
                      f'data-due="{c["due"].isoformat() if c["due"] else ""}" '
-                     f'data-fee="{_fee_d}" data-remain="{c["remain"]:.2f}" '
+                     f'data-fee="{_fee_d}" data-fee-bucket="{c.get("fee_bucket", 2)}" '
+                     f'data-fee-remain="{c.get("fee_remain_n", 0):.2f}" '
+                     f'data-fee-months="{c.get("fee_months_left") if c.get("fee_months_left") is not None else ""}" '
+                     f'data-remain="{c["remain"]:.2f}" '
                      f'data-name="{esc(c["name"])}" '
                      f'onclick="location.href=\'/billing?account={quote(c["name"])}&ym={ym}\'">'
                      f'<div class="cc-head">{acct_badge(c["name"])}'
@@ -4536,22 +4558,27 @@ class Handler(BaseHTTPRequestHandler):
                      + (f'<div class="cc-due" style="{"color:#dc2626;font-weight:700" if c.get("fee_alert") else ""}">'
                         f'{esc(c["fee_text"])}</div>' if c.get("fee_text") else '')
                      + '</div>')
-        # 「查看年费」切换按钮 + 前端排序 JS：点击循环切换 [按还款日] <-> [按年费到期日]，
+        # 「查看年费」切换按钮 + 前端排序 JS：点击循环切换 [按还款日] <-> [按年费]，
         # 直接对已渲染卡片重排 DOM，偏好存 localStorage（bk-card-sort）。
-        # 排序键（与后端 sort_key 同口径）：分组 data-grp（待还>未出账>已还清）在前，
-        # 组内按日期升序——还款日模式用 data-due；年费模式用 data-due 与 data-fee
-        # （年费到期日，只存月份取当月 1 号）取其小者；同日期按 data-remain 从大到小，
-        # 再按卡名；无日期的排最后。
+        # 按还款日模式：分组 data-grp（待还>未出账>已还清），组内按 data-due 升序，
+        # 同日期按 data-remain 从大到小，再按卡名（与后端 sort_key 同口径）。
+        # 按年费模式（主人定的顺序）：data-fee-bucket 档位
+        #   0 还没达标 > 1 已达标 > 2 未获取到(没设年费规则) > 3 已还完(无条件免/不免/积分)，再按：
+        #   ① 月份靠近（data-fee-months 升序）；② 剩余笔数/金额大（data-fee-remain 降序）；
+        #   ③ 还款到期近（data-due 升序）；④ 还差金额大（data-remain 降序）；⑤ 卡名。
         sort_js = """<script>
 function _cardKey(c,mode){
-  var due=c.getAttribute("data-due")||"";
-  var fee=c.getAttribute("data-fee")||"";
-  var near=due;
-  if(mode==="fee"){near=(due&&fee)?(due<fee?due:fee):(due||fee);}
-  return [parseInt(c.getAttribute("data-grp")||"2",10),
-          near||"9999-12-31",
-          -(parseFloat(c.getAttribute("data-remain"))||0),
-          c.getAttribute("data-name")||""];
+  var due=c.getAttribute("data-due")||"9999-12-31";
+  var remain=-(parseFloat(c.getAttribute("data-remain"))||0);
+  var name=c.getAttribute("data-name")||"";
+  if(mode==="fee"){
+    var bucket=parseInt(c.getAttribute("data-fee-bucket")||"2",10);
+    var fm=c.getAttribute("data-fee-months");
+    var months=(fm===""||fm==null)?999:parseInt(fm,10);
+    var frem=-(parseFloat(c.getAttribute("data-fee-remain"))||0);
+    return [bucket,months,frem,due,remain,name];
+  }
+  return [parseInt(c.getAttribute("data-grp")||"2",10),due,remain,name];
 }
 function _cardCmp(a,b,mode){
   var ka=_cardKey(a,mode),kb=_cardKey(b,mode);
