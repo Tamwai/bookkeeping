@@ -4151,9 +4151,23 @@ class Handler(BaseHTTPRequestHandler):
         q = get("q", "")
         ledger = get("ledger", "") or ALL_LEDGERS
         rb = get("rb", "")
+        _t = get("type", "")
+        start = get("start", "")
+        end = get("end", "")
+        try:
+            _page = max(1, int(get("page", "1")))
+        except ValueError:
+            _page = 1
+        _pagesz = 200
         rows = recs
         if ledger != ALL_LEDGERS:
             rows = [r for r in rows if r["ledger"] == ledger]
+        if _t:
+            rows = [r for r in rows if r.get("type", "") == _t]
+        if start:
+            rows = [r for r in rows if r.get("ts", "")[:10] >= start]
+        if end:
+            rows = [r for r in rows if r.get("ts", "")[:10] <= end]
         if rb == "1":
             rows = [r for r in rows if reimburse_status(r) == 1]
         elif rb == "2":
@@ -4168,20 +4182,51 @@ class Handler(BaseHTTPRequestHandler):
             ql = q.lower()
             rows = [r for r in rows
                     if ql in ((r.get("note") or "") + (r.get("merchant") or "") +
-                              " ".join(r.get("tags") or [])).lower()
+                              " ".join(r.get("tags") or []) +
+                              (r.get("cat1") or "") + (r.get("cat2") or "") +
+                              (r.get("member") or "") + (r.get("account") or "") +
+                              (r.get("account2") or "")).lower()
                     or (qamt is not None and abs(float(r["amount"]) - qamt) < 0.005)]
-        rows = sorted(rows, key=lambda r: r["ts"], reverse=True)[:200]
+        rows = sorted(rows, key=lambda r: r["ts"], reverse=True)
+        _total = len(rows)
+        rows = rows[(_page - 1) * _pagesz:_page * _pagesz]
+        type_opts = "".join(f'<option value="{t}"{" selected" if t == _t else ""}>{t}</option>'
+                            for t in ("收入", "支出", "转账", "借贷"))
         rbopts = "".join(f'<option value="{v}"{" selected" if v == rb else ""}>{lbl}</option>'
                          for v, lbl in (("", "全部"), ("1", "待报销"), ("2", "已报销"), ("any", "报销相关")))
-        body = (f'<form method="get" action="/search"><div class="row"><div><label>搜备注 / 商家 / 标签 / 金额</label>'
-                f'<input name="q" value="{esc(q)}" placeholder="比如：拼多多、旅游 或 21.31"></div>'
+        _pages = (_total + _pagesz - 1) // _pagesz if _total else 1
+        def _page_url(p):
+            qs = []
+            if q: qs.append(f'q={quote(q)}')
+            if _t: qs.append(f'type={quote(_t)}')
+            if start: qs.append(f'start={quote(start)}')
+            if end: qs.append(f'end={quote(end)}')
+            if ledger != ALL_LEDGERS: qs.append(f'ledger={quote(ledger)}')
+            if rb: qs.append(f'rb={rb}')
+            qs.append(f'page={p}')
+            return '/search?' + '&'.join(qs)
+        _pg = ''
+        if _pages > 1:
+            _pg = '<div class="search-pager">'
+            if _page > 1:
+                _pg += f'<a href="{_page_url(_page-1)}">上一页</a>'
+            _pg += f'<span class="pager-now">{_page} / {_pages}</span>'
+            if _page < _pages:
+                _pg += f'<a href="{_page_url(_page+1)}">下一页</a>'
+            _pg += f'<span class="pager-meta">共 {_total} 笔，每页 {_pagesz} 笔</span></div>'
+        body = (f'<form method="get" action="/search"><div class="row"><div><label>搜关键词</label>'
+                f'<input name="q" value="{esc(q)}" placeholder="备注/商家/类别/使用人/账户/标签/金额"></div>'
+                f'<div><label>类型</label><select name="type"><option value="">全部</option>{type_opts}</select></div>'
+                f'<div><label>起始</label><input type="date" name="start" value="{esc(start)}"></div>'
+                f'<div><label>截止</label><input type="date" name="end" value="{esc(end)}"></div>'
                 f'<input type="hidden" name="ledger" value="{esc(ledger)}">'
                 f'<div style="display:none"><label>报销状态</label><select name="rb">{rbopts}</select></div>'
                 f'<div><button type="submit">搜索</button></div></div></form>'
-                f"<p class=\"muted\">{len(rows)} 笔（最多显示 200 笔）</p>" + table(rows, show_ledger=True))
+                f"{_pg}" + table(rows, show_ledger=True))
         self._send(page("搜索", "", body, tab="month",
                         ledger_html=ledger_topbar("/search", recs, ledger,
-                                                  keep={"q": q, "rb": rb}, allow_all=True)))
+                                                  keep={"q": q, "rb": rb, "type": _t, "start": start, "end": end},
+                                                  allow_all=True)))
 
     # ---- 报销管理 ----
     def _reimburse(self, recs, get):
