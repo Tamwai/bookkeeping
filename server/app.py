@@ -4221,7 +4221,7 @@ class Handler(BaseHTTPRequestHandler):
                 f'<div><label>截止</label><input type="date" name="end" value="{esc(end)}"></div>'
                 f'<input type="hidden" name="ledger" value="{esc(ledger)}">'
                 f'<div style="display:none"><label>报销状态</label><select name="rb">{rbopts}</select></div>'
-                f'<div><button type="submit">搜索</button></div></div></form>'
+                f'<div><button type="submit">搜索</button> <a class="btn" href="/search?ledger={esc(ledger)}">清除</a></div></div></form>'
                 f"{_pg}" + table(rows, show_ledger=True))
         self._send(page("搜索", "", body, tab="month",
                         ledger_html=ledger_topbar("/search", recs, ledger,
