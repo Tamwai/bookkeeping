@@ -858,7 +858,7 @@ def update_account_settings(name, group, hide, ignore, statement_day,
         STMT_DAY[name] = sd
     # 年费规则：方式/要求/到期月，只改该账户
     mode = (fee_mode or "").strip()
-    if mode in ("count", "points", "amount", "free", "none"):
+    if mode in ("count", "points", "amount", "free", "none", "valid"):
         rule = {"mode": mode}
         need = _amt(fee_need, "免年费要求")
         if need is not None:
@@ -4430,6 +4430,8 @@ class Handler(BaseHTTPRequestHandler):
             when = f"{eff} 到期" if eff else "到期月未设"
             if mode == "free":
                 c["fee_text"] = f"年费：无条件免 · {when}"
+            elif mode == "valid":
+                c["fee_text"] = f"年费：有效期内免 · {when}"
             elif mode == "none":
                 c["fee_text"] = f"年费：不免" + (f" ¥{money(fee_amt)}" if fee_amt else "") + f" · {when}"
                 c["fee_alert"] = months_left is not None and months_left <= 3
@@ -4460,7 +4462,7 @@ class Handler(BaseHTTPRequestHandler):
             elif mode == "amount" and need:
                 _fee_gap_amt = float(need) - spent_amt
                 c["fee_bucket"], c["fee_remain_n"] = (3, 0) if spent_amt >= need else (0, _fee_gap_amt)
-            elif mode in ("free", "none", "points"):
+            elif mode in ("free", "none", "points", "valid"):
                 c["fee_bucket"], c["fee_remain_n"] = (2, 0)
             elif not mode:
                 c["fee_bucket"], c["fee_remain_n"] = (1, 0)
@@ -4978,7 +4980,8 @@ function toggleCardSort(){
                     _r = _m.get("annual_fee_rule") or {}
                     _modes = [("", "未设置"), ("count", "按刷卡次数免"),
                               ("points", "按积分免"), ("amount", "按消费金额免"),
-                              ("free", "无条件免"), ("none", "不免年费")]
+                              ("free", "无条件免"), ("none", "不免年费"),
+                              ("valid", "有效期内免")]
                     _opts = "".join(
                         f'<option value="{v}"{" selected" if _r.get("mode", "") == v else ""}>{t}</option>'
                         for v, t in _modes)
