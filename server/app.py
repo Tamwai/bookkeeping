@@ -6991,7 +6991,7 @@ def main():
 
 
 def run_tray(server):
-    """exe 托盘图标：打开 / 重启 / 退出。没有 pystray 时退回普通运行。"""
+    """exe 托盘图标：打开 / 退出。没有 pystray 时退回普通运行。"""
     try:
         import pystray
         from PIL import Image, ImageDraw
@@ -7007,10 +7007,6 @@ def run_tray(server):
     def on_open(icon, item):
         webbrowser.open(f"http://127.0.0.1:{PORT}/")
 
-    def on_restart(icon, item):
-        icon.stop()
-        os.execv(sys.executable, [sys.executable] + sys.argv[1:])
-
     def on_exit(icon, item):
         icon.stop()
         server.shutdown()
@@ -7018,7 +7014,6 @@ def run_tray(server):
 
     menu = pystray.Menu(
         pystray.MenuItem("打开记账", on_open, default=True),
-        pystray.MenuItem("重启", on_restart),
         pystray.MenuItem("退出", on_exit),
     )
     pystray.Icon("bookkeeping", img, "记账", menu).run()
