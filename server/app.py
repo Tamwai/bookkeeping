@@ -6316,14 +6316,16 @@ if(merchBox){merchBox.addEventListener("click",function(ev){var t=ev.target;if(t
 // 标签 chips：点一下追加一个标签（已有的不再重复加）
 var tagsInput=document.getElementById("tags"),tagsBox=document.getElementById("tagsChips");
 if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.classList&&t.classList.contains("chip")){var v=t.getAttribute("data-v");var cur=tagsInput.value.split(/\\s+/).filter(Boolean);if(cur.indexOf(v)===-1){cur.push(v);tagsInput.value=cur.join(" ");syncFieldBtn("标签",tagsInput.value);}}});}
-// 手机端（<768px）：输入聚焦时隐藏保存条，失焦恢复；电脑/平板保存条常驻
+// 手机端：小屏（<768px）或触摸屏设备，输入聚焦时隐藏保存条，失焦恢复；电脑/大屏保存条常驻
+// 注意：本脚本在 .form-actions 元素之前执行，必须等 DOM 加载完再绑定
+var _isTouch = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0) || (navigator.msMaxTouchPoints > 0) || (window.matchMedia && window.matchMedia('(max-width:767px)').matches);
+function _bindFabHide(){
 var _fab=document.querySelector('.form-actions');
-// 手机端：触摸屏设备（maxTouchPoints>0 或 ontouchstart）输入聚焦时隐藏保存条，失焦恢复；非触摸设备保存条常驻
-var _isTouch = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0) || (navigator.msMaxTouchPoints > 0);
-if(_fab && _isTouch){
+if(!_fab || !_isTouch) return;
 document.querySelectorAll('input,textarea,select').forEach(function(el){
 el.addEventListener('focus',function(){_fab.style.display='none';});
 el.addEventListener('blur',function(){_fab.style.display='';});});}
+if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',_bindFabHide);}else{_bindFabHide();}
 </script>""")
         cat_js = cat_js.replace("__IS_EDIT__", "true" if r.get("uuid") else "false")
         # 大类 chips（服务端直接渲染）
