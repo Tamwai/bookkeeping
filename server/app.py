@@ -4305,9 +4305,8 @@ class Handler(BaseHTTPRequestHandler):
 """
 
         body += cat_toggle_js
-        self._send(page("统计", "", body, tab="stats",
-                        ledger_html=ledger_topbar("/stats", recs, ledger,
-                                                  keep={"ym": ym}, allow_all=True)))
+
+    def _search(self, recs, get):
         q = get("q", "")
         ledger = get("ledger", "") or ALL_LEDGERS
         rb = get("rb", "")
@@ -4398,7 +4397,6 @@ class Handler(BaseHTTPRequestHandler):
                                                   keep={"q": q, "rb": rb, "type": _t, "start": start, "end": end},
                                                   allow_all=True)))
 
-    # ---- 报销管理 ----
     def _reimburse(self, recs, get):
         """报销管理：列出待报销，勾选后填报销金额，保存即生成一笔报销款收入，并把勾选的改成已报销。"""
         done = get("done", "") == "1"
