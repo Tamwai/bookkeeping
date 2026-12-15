@@ -2857,6 +2857,7 @@ html[data-theme="dark"] .src-badge.custom{background:#3a2a08;color:#fcd34d}
 @media (min-width:700px){body{padding-left:calc((100% - 920px)/2);padding-right:calc((100% - 920px)/2)}}
 .topbar{margin:16px auto 10px;align-items:center}
 .topbar .tb-title{font-size:21px}
+.topbar .tb-left{display:flex;align-items:center;gap:10px;min-width:0}
 .topbar .tb-ledger{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:4px 12px}
 .topbar .tb-ledger:empty{display:none}
 .topbar .tb-right{flex:none;margin-left:auto}
@@ -3245,7 +3246,7 @@ def tabbar(cur):
 KEEP_JS = '<script>(function(){try{\nvar key=location.pathname+location.search;\nvar ds=document.querySelectorAll("details[data-keep]");\nvar saved={};try{saved=JSON.parse(sessionStorage.getItem("bk-open:"+key)||"{}")}catch(e){}\nds.forEach(function(d){var id=d.getAttribute("data-keep");\n  if(id in saved)d.open=!!saved[id];\n  d.addEventListener("toggle",function(){saved[id]=d.open;\n    try{sessionStorage.setItem("bk-open:"+key,JSON.stringify(saved))}catch(e){}});});\ndocument.addEventListener("click",function(e){\n  var t=e.target.closest(".rec-card,.rb-row,tr[data-href],a[href^=\'/record\'],a[href^=\'/edit\']");\n  if(t){try{sessionStorage.setItem("bk-scroll:"+key,JSON.stringify({y:window.scrollY,t:Date.now()}))}catch(e){}}},true);\nvar nav=(performance.getEntriesByType&&performance.getEntriesByType("navigation")[0])||{};\nvar back=nav.type==="back_forward"||/\\/(record|edit)(\\?|$)/.test(document.referrer||"");\nif(back){try{var sc=JSON.parse(sessionStorage.getItem("bk-scroll:"+key)||"null");\n  if(sc&&Date.now()-sc.t<1800000)requestAnimationFrame(function(){window.scrollTo(0,sc.y)});}catch(e){}}\n}catch(e){}})();</script>'
 
 
-def page(title, ledger, body, tab="", ledger_html=None):
+def page(title, ledger, body, tab="", ledger_html=None, title_extra=""):
     # exe 模式下显示加载的 app.py 路径，便于排查是否读到外置
     _foot = ""
     if getattr(sys, "frozen", False):
@@ -3255,7 +3256,9 @@ def page(title, ledger, body, tab="", ledger_html=None):
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, interactive-widget=resizes-content\">"
             "<script>try{document.documentElement.dataset.theme=localStorage.getItem('bk-theme')||'orange';document.documentElement.dataset.amt=localStorage.getItem('bk-amt')||'cn'}catch(e){document.documentElement.dataset.amt='cn'}</script>"
             f"<title>{esc(title)} - 记账</title><style>{CSS}</style></head><body>"
-            f"<header class=\"topbar\"><div class=\"tb-title\">{esc(title)}</div>"
+            f"<header class=\"topbar\"><div class=\"tb-left\"><div class=\"tb-title\">{esc(title)}</div>"
+            + (title_extra or "")
+            + "</div>"
             + (f'<div class="tb-right">{ledger_html}</div>' if ledger_html
                else f"<div class=\"tb-ledger\">{esc(ledger)}</div>")
             + "</header>"
@@ -4860,7 +4863,9 @@ function toggleCardSort(){
                 f'<a class="btn btn-ghost btn-sm" href="/billing?account={quote(name)}">账单页</a>'
                 f'<a class="btn btn-ghost btn-sm" href="/settings/accounts?edit={quote(encode_entity("account", name, "", ""))}">账户设置</a></div>'
                 + hero + cards)
-        self._send(page(name, "", body, tab="accounts"))
+        _acct_add = (f'<a class="btn btn-sm" style="padding:4px 12px;min-height:30px;font-size:13px;'
+                     f'white-space:nowrap" href="/add?account={quote(name)}">记一笔</a>')
+        self._send(page(name, "", body, tab="accounts", title_extra=_acct_add))
 
     # ---- 设置：隐藏账户 ----
     # ---- 设置（App 式二级页面：/settings 分组列表，/settings/<section> 子页）----
@@ -6332,8 +6337,8 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             # URL 预填：type/account/account2/amount（卡片页「还款」按钮等入口）
             for _k in ("type", "account", "account2", "amount", "cat1", "cat2", "member"):
                 _v = get(_k, "")
-                if _v and not pre.get(_k):
-                    pre[_k] = _v
+                if _v:
+                    pre[_k] = _v  # URL 显式指定优先（如账户页「记一笔」带账户）
         body = ('<form method="post" action="/add" id="addForm" enctype="multipart/form-data">'
                 + self._form_fields(recs, pre) +
                 '<div class="form-row" id="fieldAttach" style="display:none"><label>附件</label>'
