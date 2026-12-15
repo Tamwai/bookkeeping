@@ -6126,7 +6126,7 @@ if(window.renderChipsForType)renderChipsForType();
 if(!catByType[t]&&CATDEFAULTS[t])catByType[t]=CATDEFAULTS[t].slice();if(["借入","借出","还款","收款"].indexOf(t)!==-1&&catByType[t])catByType[t][1]=t;
 if(catByType[t]){if(catByType[t][2]){document.getElementById("account").value=catByType[t][2];syncFieldBtn("账户",catByType[t][2]);}if(catByType[t][3]){document.getElementById("account2").value=catByType[t][3];syncFieldBtn("账户2",catByType[t][3]);}document.getElementById("cat1").value=catByType[t][0];document.getElementById("cat2").value=catByType[t][1];var pb=document.getElementById("catPickBtn");if(pb)pb.textContent=catByType[t][1]||"选择类别";}
 if(window._cat2Items!==undefined){var _cl=(t==="收入")?INCCATS:((t==="转账")?TRANCATS:((["借入","借出","还款","收款"].indexOf(t)!==-1)?[t]:ALLCATS2));window._cat2Items=_cl.map(function(k){return [k,0];});}
-var rb=document.querySelector(".field-tab[data-f=报销]");if(rb)rb.style.display=(t==="支出")?"":"none";var b2=document.querySelector(".field-tab[data-f=账户2]");if(b2)b2.style.display=(t==="收入"||t==="支出")?"none":"";var ar=document.querySelector(".field-tab[data-f=→]");if(ar){ar.style.display=(t==="收入"||t==="支出")?"none":"";ar.textContent="→";}["成员","商家"].forEach(function(f){var b=document.querySelector(".field-tab[data-f="+f+"]");if(b)b.style.display=(f==="成员"?(["收入","支出","借入","借出","还款","收款"].indexOf(t)!==-1):(t==="收入"||t==="支出"))?"":"none";});
+var rb=document.querySelector(".field-tab[data-f=报销]");if(rb)rb.style.display=(t==="支出")?"":"none";var b2=document.querySelector(".field-tab[data-f=账户2]");if(b2)b2.style.display=(t==="收入"||t==="支出")?"none":"";var ar=document.querySelector(".field-tab[data-f=→]");if(ar){ar.style.display=(t==="收入"||t==="支出")?"none":"";ar.textContent="→";}["成员","商家"].forEach(function(f){var b=document.querySelector(".field-tab[data-f="+f+"]");if(b)b.style.display=(f==="成员"||t==="收入"||t==="支出")?"":"none";});
 var iw=document.getElementById("interestWrap");if(iw)iw.style.display=(["借入","借出","还款","收款"].indexOf(t)!==-1)?"flex":"none";
 
 var aw=document.getElementById("acct2Wrap");var al=document.getElementById("acctLabel");if(al)al.textContent=(t==="收入")?"到账账户":(t==="支出")?"付款账户":(t==="转账"||t==="借出"||t==="还款")?"转出账户":"转入账户";var al2=document.querySelector("#acct2Wrap label");if(al2)al2.textContent=(t==="借入"||t==="收款")?"转出账户":"转入账户";if(aw)aw.style.display="none";
@@ -6980,11 +6980,8 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             "merchant": _g("merchant", ""),
             "tags": parse_tags(_g("tags", "")),
             "note": _g("note", ""),
-            # 成员（使用人）：收入/支出/借贷四类都可在界面选择并保存；
-            # 转账界面无成员控件，新增时清空避免把预填旧值偷偷带进去（编辑保留原值）
-            "member": (_g("member", DEFAULT_MEMBER)
-                       if u.path == "/edit" or _g("type", "支出") in ("收入", "支出", "借入", "借出", "还款", "收款")
-                       else ""),
+            # 成员（使用人）：所有交易类型（含借贷、转账）都可在界面选择并保存
+            "member": _g("member", DEFAULT_MEMBER),
             "reimburse": int(_g("reimburse", "0") or 0),
             "refund_of": _rf_of,
             "source": old.get("source", "manual") if old else "manual",
