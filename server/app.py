@@ -4084,14 +4084,10 @@ class Handler(BaseHTTPRequestHandler):
                 _acc += _pc
                 _leg += (f'<div><i style="background:{_pal[_i % len(_pal)]}"></i>{esc(_k)}'
                          f'<span class="v">¥{money(_v)}</span><span class="pc">{_pc:.1f}%</span></div>')
-            donut = (f'<div class="chart-card"><h3>'
-                     f'<span>{ym} 支出分类占比</span>'
-                     f'<button type="button" id="catViewToggle" class="btn btn-ghost btn-sm" style="margin-left:8px;padding:3px 10px;font-size:12px;min-height:26px">显示大类</button>'
-                     f'</h3><div class="donut-wrap">'
+            donut = (f'<div class="chart-card"><h3>{ym} 支出分类占比</h3><div class="donut-wrap">'
                      f'<div class="donut" style="background:conic-gradient({",".join(_segs)})">'
                      f'<div class="donut-c">支出<b>¥{money(_ctot)}</b></div></div>'
-                     f'<div class="donut-legend">{_leg}</div></div>'
-                     f'<div id="catViewBars" class="cat-view-bars"></div></div>')
+                     f'<div class="donut-legend">{_leg}</div></div></div>')
         else:
             donut = f'<div class="chart-card"><h3>{ym} 支出分类占比</h3><div class="empty">本月没有支出记录</div></div>'
         _inc = {}
@@ -4164,8 +4160,9 @@ class Handler(BaseHTTPRequestHandler):
                 f'<select name="ym" aria-label="月份（分类统计）">{month_options(lrecs, ym)}</select>'
                 f'<button type="submit">查看</button></div></form>'
                 + month_nav + month_card + pend_line + trend_svg + '<div class="chart-grid">' + donut + inc_chart + '</div>' + bal_chart +
-                f"<h2>{ym} 支出分类 <span class=\"pill\">{len(_sorted_c1)} 大类</span></h2>"
-                f"{cat_rows_html or '<p class=\"muted\">本月没有支出记录</p>'}"
+                f'<h2 style="display:flex;align-items:center;gap:8px">{ym} 支出分类 <span class="pill">{len(_sorted_c1)} 大类</span>'
+                f'<button type="button" id="catViewToggle" class="btn btn-ghost btn-sm" style="margin-left:auto;padding:3px 10px;font-size:12px;min-height:26px">显示大类</button></h2>'
+                f'<div id="catViewList">{cat_rows_html or '<p class="muted">本月没有支出记录</p>'}</div>'
                 + (
                     f'<details class="cat-group"><summary class="cat-group-summary">'
                     f'<span><span class="cat-dot" style="background:#eab308"></span>{ym} 标签支出 '
@@ -4205,65 +4202,46 @@ class Handler(BaseHTTPRequestHandler):
 <script>
 (function(){{
   function money(x){{var v=parseFloat(x);if(isNaN(v))v=0;if(Math.abs(v)<0.005)v=0;return v.toFixed(2);}}
-  var CAT1 = {json.dumps(_cat1_js, ensure_ascii=False)};
+  function esc(s){{return String(s).replace(/[&<>"']/g,function(c){{return {{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c];}});}}
   var CAT2_BY_C1 = {json.dumps(_cat2_by_cat1, ensure_ascii=False)};
+  var _pal = {json.dumps(_pal[:len(_cat1_js)], ensure_ascii=False)};
   var CTOT = {_ctot};
-  var PAL = {json.dumps(_pal[:len(_cat1_js)], ensure_ascii=False)};
-  var toggleBtn = document.getElementById('catViewToggle');
-  var barsBox = document.getElementById('catViewBars');
-  var isBig = true; // true=大类, false=小类
-  function renderBars(data, title){{
-    if(!data.length){{ barsBox.innerHTML='<p class="muted">无数据</p>'; return; }}
-    var maxV = data[0][1];
-    barsBox.innerHTML = '<h4 style="margin:12px 0 6px">'+title+'</h4>'
-      + data.map(function(d,i){{
-        var pc = (d[1]/CTOT*100).toFixed(1);
-        return '<div class="hbar"><div class="top"><span style="display:inline-flex;align-items:center;gap:6px">'
-          + '<i style="width:8px;height:8px;border-radius:50%;background:'+PAL[i%PAL.length]+'"></i>'
-          + '<a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'" style="text-decoration:none;color:inherit">'+d[0]+'</a>'
-          + '</span><span class="v">¥'+money(d[1])+'</span><span class="muted">'+pc+'%</span></div>'
-          + '<div class="bar-wrap"><div class="bar exp" style="width:'+(d[1]/maxV*100).toFixed(1)+'%;background:'+PAL[i%PAL.length]+'"></div></div></div>';
-      }}).join("");
+  var LIST = document.getElementById('catViewList');
+  var TOGGLE = document.getElementById('catViewToggle');
+  var bigHTML = LIST ? LIST.innerHTML : '';   // 服务端已渲染的大类分组视图，切回时直接还原
+  var isBig = true;  // true=显示大类, false=显示小类
+  var flat = [];
+  for(var c1 in CAT2_BY_C1){{
+    for(var c2 in CAT2_BY_C1[c1]){{
+      if(c2) flat.push([c1, c2, CAT2_BY_C1[c1][c2]]);
+    }}
   }}
-  function renderDonut(data){{
-    var acc=0, segs="", leg="";
-    data.forEach(function(d,i){{
-      var pc=d[1]/CTOT*100;
-      segs+=PAL[i%PAL.length]+" "+acc.toFixed(2)+"% "+(acc+pc).toFixed(2)+"%";
-      acc+=pc;
-      leg+='<div><i style="background:'+PAL[i%PAL.length]+'"></i><a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'" style="text-decoration:none;color:inherit">'+d[0]+'</a>'
-        +'<span class="v">¥'+money(d[1])+'</span><span class="pc">'+pc.toFixed(1)+'%</span></div>';
-    }});
-    document.querySelector('.donut').style.background='conic-gradient('+segs+')';
-    document.querySelector('.donut-legend').innerHTML=leg;
+  flat.sort(function(a,b){{return b[2]-a[2];}});
+  var smax = flat.length ? flat[0][2] : 0;
+  function smallHTML(){{
+    if(!flat.length) return '<p class="muted">本月没有支出记录</p>';
+    var head = '<h4 style="margin:6px 0 8px;font-size:14px">小类金额（前 20）</h4>';
+    var rows = flat.slice(0,20).map(function(d){{
+      var pc = CTOT ? (d[2]/CTOT*100).toFixed(1) : '0.0';
+      var w = smax ? (d[2]/smax*100).toFixed(1) : 0;
+      var link = '/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'&cat2='+encodeURIComponent(d[1]);
+      return '<div class="hbar"><div class="top"><span>'+esc(d[1])+' <span class="muted">· '+esc(d[0])+'</span></span>'
+        + '<span class="v"><a href="'+link+'" style="text-decoration:none;color:inherit">¥'+money(d[2])+'</a></span>'
+        + '<span class="muted">'+pc+'%</span></div>'
+        + '<div class="bar-wrap"><a href="'+link+'" style="display:block"><div class="bar exp" style="width:'+w+'%"></div></a></div></div>';
+    }}).join('');
+    return head + rows;
   }}
-  if(toggleBtn){{
-    toggleBtn.addEventListener('click',function(){{
-      isBig=!isBig;
-      toggleBtn.textContent=isBig?'显示大类':'显示小类';
-      if(isBig){{
-        renderDonut(CAT1);
-        renderBars(CAT1, '大类金额');
-      }}else{{
-        // 小类：扁平化所有小类
-        var flat=[];
-        for(var c1 in CAT2_BY_C1){{
-          for(var c2 in CAT2_BY_C1[c1]) flat.push([c1+' / '+c2, CAT2_BY_C1[c1][c2]]);
-        }}
-        flat.sort(function(a,b){{return b[1]-a[1];}});
-        var donutData=flat.slice(0,7);
-        var other=flat.slice(7).reduce(function(s,d){{return s+d[1];}},0);
-        if(other>0) donutData.push(['其他',other]);
-        renderDonut(donutData);
-        renderBars(flat.slice(0,20), '小类金额（前 20）');
-      }}
+  if(TOGGLE){{
+    TOGGLE.addEventListener('click',function(){{
+      isBig = !isBig;
+      TOGGLE.textContent = isBig ? '显示大类' : '显示小类';
+      if(LIST) LIST.innerHTML = isBig ? bigHTML : smallHTML();
     }});
   }}
-  // 初始渲染
-  if(isBig){{ renderBars(CAT1, '大类金额'); }}
 }})();
 </script>
-"""  # 已用 f-string 插值 {ledger}/{ym}，不再需要 .format()
+"""
 
         body += cat_toggle_js
         self._send(page("统计", "", body, tab="stats",
