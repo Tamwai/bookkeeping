@@ -9,6 +9,8 @@
 配置：config.json（数据文件路径、端口、账本、每张卡的账单日）。
 环境变量：BOOKKEEP_DATA（数据文件路径）、BOOKKEEP_PORT（端口）会覆盖配置。
 """
+import calendar
+import functools
 import html
 import io
 import json
@@ -42,7 +44,83 @@ from datetime import date, datetime, timedelta
 
 VERSION = "0.2.0"
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+MAX_BODY = 32 * 1024 * 1024          # 单次请求体上限 32MB
+MAX_PACKAGE = 64 * 1024 * 1024       # 同步包解压后大小上限 64MB
+MAX_PACKAGE_LINES = 200000           # 同步包行数上限
+
+ZERO = Decimal("0")
+ONE = Decimal("1")
+CENT = Decimal("0.01")
+EPS = Decimal("0.005")               # 分位显示阈值（与 money() 的 0.005 口径一致）
+
+
+def dec(v):
+    """金额转 Decimal：float 先经 str() 去掉二进制尾差，字符串/Decimal 取十进制字面量。"""
+    if isinstance(v, Decimal):
+        return v
+    if v is None or v == "":
+        return ZERO
+    try:
+        return Decimal(str(v))
+    except (InvalidOperation, ValueError, TypeError):
+        return ZERO
+
+
+def fnum(v):
+    """量化到分并返回 float，供写回 JSONL 与 HTML/JS 数值使用（保持原有存储类型不变）。"""
+    return float(dec(v).quantize(CENT, rounding=ROUND_HALF_UP))
+
+
+def strict_amount(v, label="金额"):
+    """表单金额严格校验：非法/NaN/Inf/超范围一律拒绝，不静默按 0 落库。"""
+    try:
+        d = Decimal(str(v))
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError(f"{label}不是合法数字：{v}")
+    if not d.is_finite() or abs(d) > Decimal("1e12"):
+        raise ValueError(f"{label}超出允许范围：{v}")
+    return d.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+# 破坏性操作的一次性确认 token：页面渲染时签发，提交后立即消费，重放/伪造直接拒绝
+_CONFIRM_TOKENS = {}
+
+
+def new_confirm_token():
+    import secrets
+    tok = secrets.token_urlsafe(16)
+    with _state_lock:
+        now = time.time()
+        for k in [k for k, v in _CONFIRM_TOKENS.items() if v < now]:
+            _CONFIRM_TOKENS.pop(k, None)
+        if len(_CONFIRM_TOKENS) > 500:
+            for k in list(_CONFIRM_TOKENS)[:100]:
+                _CONFIRM_TOKENS.pop(k, None)
+        _CONFIRM_TOKENS[tok] = now + 3600
+    return tok
+
+
+def check_confirm_token(tok):
+    if not tok:
+        raise ValueError("确认已失效，请刷新页面后重新操作")
+    with _state_lock:
+        exp = _CONFIRM_TOKENS.pop(tok, None)
+    if exp is None or exp < time.time():
+        raise ValueError("确认已失效，请刷新页面后重新操作")
+
+
+def audit_log(action, detail=""):
+    """破坏性/写操作审计日志（同步文件夹根目录 audit.jsonl，不进同步包）。"""
+    try:
+        line = json.dumps({"ts": now_str(), "space": CURRENT_SPACE_ID,
+                           "action": action, "detail": detail}, ensure_ascii=False)
+        with open(os.path.join(HERE, "audit.jsonl"), "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception as ex:
+        print("审计日志写入失败：" + str(ex), file=sys.stderr)
 
 HERE = os.environ.get("BOOKKEEP_HOME") or (
     os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False)
@@ -174,7 +252,35 @@ LEDGERS = CONFIG.setdefault("ledgers", ["日常账本"])
 HISTORICAL_LEDGERS = CONFIG.get("historical_ledgers", [])
 STMT_DAY = {k: int(v) for k, v in CONFIG.get("statement_day", {}).items()}
 DEFAULT_MEMBER = CONFIG.get("default_member", "")
-TYPES = ["支出", "收入", "转账", "借入", "借出", "还款", "收款"]
+TYPES = ["支出", "收入", "转账"]
+LOAN_TYPES = ("借入", "借出", "还款", "收款")
+# 界面/搜索用的语义类型：借贷是转账的 cat1 细分，落库 type 只有三种
+SEMANTIC_TYPES = ["支出", "收入", "转账", "借入", "借出", "还款", "收款"]
+
+
+def effective_type(r):
+    """还原语义方向：type=转账时按 cat1 区分借入/借出/还款/收款；
+    旧数据 type 本身是借贷四类时原样返回（迁移前兼容）。"""
+    t = r.get("type")
+    if t == "转账":
+        c1 = r.get("cat1") or ""
+        return c1 if c1 in LOAN_TYPES else "转账"
+    return t
+
+
+def normalize_record_type(r):
+    """落库归一化：借贷四类 -> type=转账、cat1=原type；cat2 同名占位清掉，
+    原 cat2 有细分信息（人情/入伙等）则保留。幂等。"""
+    t = r.get("type")
+    if t in LOAN_TYPES:
+        r["type"] = "转账"
+        r["cat1"] = t
+        if (r.get("cat2") or "") == t:
+            r["cat2"] = ""
+    elif t == "转账" and (r.get("cat1") or "") in LOAN_TYPES:
+        if (r.get("cat2") or "") == r.get("cat1"):
+            r["cat2"] = ""
+    return r
 # 已删除账户名单在 config.json 的 deleted_accounts 里（个人数据不进代码库）
 DELETED_ACCOUNTS = set(CONFIG.get("deleted_accounts", []))
 
@@ -185,6 +291,33 @@ DELETED_ACCOUNTS = set(CONFIG.get("deleted_accounts", []))
 CURRENT_SPACE_ID = "default"
 CURRENT_SPACE_NAME = "我的记账空间"
 SPACES_PATH = os.path.join(HERE, "spaces.json")
+
+# 全局状态（CONFIG / DATA_FILE / _state 等）由这把可重入锁串行保护：
+# 请求处理、空间切换、后台自动同步都在同一把锁内运行，避免跨空间串写。
+_state_lock = threading.RLock()
+
+
+def _atomic_json_write(path, obj):
+    """原子写 JSON：同目录临时文件 + flush/fsync + os.replace。
+    避免并发写或进程中断留下半截配置；_state_lock 保证同进程内不互相覆盖。"""
+    with _state_lock:
+        d = os.path.dirname(os.path.abspath(path))
+        os.makedirs(d, exist_ok=True)
+        tmp = os.path.join(d, ".%s-%d-%d.tmp" % (
+            os.path.basename(path), os.getpid(), threading.get_ident()))
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False, indent=1)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
 
 def spaces_registry():
@@ -205,9 +338,7 @@ def spaces_registry():
 
 
 def _save_registry(reg):
-    with open(SPACES_PATH, "w", encoding="utf-8") as f:
-        json.dump(reg, f, ensure_ascii=False, indent=1)
-        f.write("\n")
+    _atomic_json_write(SPACES_PATH, reg)
 
 
 def space_dir(space_id):
@@ -576,7 +707,7 @@ def merge_spaces(source_id, target_id):
                     continue
                 r = json.loads(line)
                 if r.get("uuid"):
-                    by[r["uuid"]] = r
+                    by[r["uuid"]] = normalize_record_type(r)
     incoming = list(by.values())
     for r in incoming:
         if r.get("deleted"):
@@ -616,7 +747,7 @@ def merge_spaces(source_id, target_id):
             if v not in cur:
                 cur.append(v)
         exp[parent] = cur
-    for kind in ("income", "transfer", "loan"):
+    for kind in ("income", "transfer"):
         cur = list(cats.get(kind, []) or [])
         for v in src_cats.get(kind, []) or []:
             if v not in cur:
@@ -669,10 +800,14 @@ def _attach_path(fname):
     """安全解析附件文件名到真实磁盘路径，防止目录穿越。"""
     if not fname or "\\" in fname or ".." in fname or fname.startswith("/"):
         return None
-    _p = os.path.join(_attach_dir(), fname)
-    if os.path.abspath(_p).startswith(os.path.abspath(_attach_dir())):
-        return _p
-    return None
+    _root = os.path.abspath(_attach_dir())
+    _p = os.path.abspath(os.path.join(_root, fname))
+    try:
+        if os.path.commonpath([_root, _p]) != _root:
+            return None
+    except ValueError:
+        return None
+    return _p
 
 
 def _attach_mime(fname):
@@ -817,7 +952,7 @@ def update_account_settings(name, group, hide, ignore, statement_day,
         if not v:
             return None
         try:
-            x = round(float(v), 2)
+            x = fnum(v)
         except ValueError:
             raise ValueError(label + "要填数字，或留空")
         if x < 0:
@@ -903,10 +1038,8 @@ def settings_accounts(recs):
 
 
 def save_config():
-    """把 CONFIG 写回 config.json（保留其他键）。设置页改完隐藏后调用。"""
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(CONFIG, f, ensure_ascii=False, indent=1)
-        f.write("\n")
+    """把 CONFIG 原子写回 config.json（保留其他键，fsync + os.replace）。"""
+    _atomic_json_write(CONFIG_PATH, CONFIG)
 
 
 # 账户分组映射在 config.json 的 account_groups 里（个人账户名不进代码库）
@@ -944,7 +1077,6 @@ DEFAULT_CATEGORIES = {
     "income": ["工资薪水", "奖金", "兼职外快", "利息", "红包", "报销款", "退款返款",
                "租金", "分红", "其他收入"],
     "transfer": ["转账", "投资", "赎回", "存钱", "取钱"],
-    "loan": ["借入", "借出", "还款", "收款"],
 }
 DEFAULT_ACCOUNTS = ["现金", "银行卡", "信用卡", "支付宝", "微信", "公积金"]
 DEFAULT_MEMBERS = ["自己", "家庭公共"]
@@ -1015,10 +1147,16 @@ function makeCombo(inputId,listId,items,onPick){ if(inputId==="cat2")window._cat
 }
 """
 # 需要双账户的类型（转出账户 + 转入账户）
-DUAL_ACCOUNT_TYPES = {"转账", "借入", "借出", "还款", "收款"}
+DUAL_ACCOUNT_TYPES = {"转账"}
 
 _lock = threading.Lock()
-_state = {"mtime": None, "size": None, "by_uuid": {}, "records": []}
+_state = {"mtime": None, "size": None, "sig": None, "by_uuid": {}, "records": []}
+
+
+def _state_sig(st):
+    """文件签名：mtime_ns + size + inode + ctime_ns，避免同尺寸同 mtime 的漏检。"""
+    return (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0),
+            getattr(st, "st_ctime_ns", 0))
 try:
     _cur_space = spaces_registry()["current"]
     if _cur_space != "default":
@@ -1035,9 +1173,10 @@ def load_records(force=False):
     try:
         st = os.stat(DATA_FILE)
     except FileNotFoundError:
-        _state.update(mtime=None, size=None, by_uuid={}, records=[], bad_lines=0)
+        _state.update(mtime=None, size=None, sig=None, by_uuid={}, records=[], bad_lines=0)
         return _state["records"]
-    if not force and _state["mtime"] == st.st_mtime_ns and _state["size"] == st.st_size:
+    sig = _state_sig(st)
+    if not force and _state["sig"] == sig:
         return _state["records"]
     by_uuid = {}
     order = []
@@ -1056,16 +1195,17 @@ def load_records(force=False):
                 continue
             if u not in by_uuid:
                 order.append(u)
-            by_uuid[u] = r
+            by_uuid[u] = normalize_record_type(r)
     recs = [by_uuid[u] for u in order if not by_uuid[u].get("deleted")]
     recs.sort(key=lambda r: (r["ts"], r["uuid"]))
-    _state.update(mtime=st.st_mtime_ns, size=st.st_size,
+    _state.update(mtime=st.st_mtime_ns, size=st.st_size, sig=sig,
                   by_uuid=by_uuid, records=recs, bad_lines=bad)
     return recs
 
 
 def append_record(rec):
     """追加一行到 JSONL，并更新内存状态。新版本打上本设备 device_id（同步合并用）。"""
+    normalize_record_type(rec)
     rec["device_id"] = device_id()
     os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
     line = json.dumps(rec, ensure_ascii=False)
@@ -1121,19 +1261,18 @@ def _space_sync(space_id):
 def _update_space_sync(space_id, fn):
     """直接修改某个空间的 sync 配置，不切换当前空间。"""
     path = os.path.join(space_dir(space_id), "config.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            cfg = json.load(f)
-    except (OSError, ValueError):
-        return None
-    sync = cfg.setdefault("sync", {})
-    fn(sync)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=1)
-        f.write("\n")
-    if space_id == CURRENT_SPACE_ID:
-        CONFIG["sync"] = sync
-    return sync
+    with _state_lock:
+        try:
+            with open(path, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            return None
+        sync = cfg.setdefault("sync", {})
+        fn(sync)
+        _atomic_json_write(path, cfg)
+        if space_id == CURRENT_SPACE_ID:
+            CONFIG["sync"] = sync
+        return sync
 
 
 def _ensure_sync_id(sync):
@@ -1152,8 +1291,11 @@ def _latest_by_uuid():
                 line = line.strip()
                 if not line:
                     continue
-                r = json.loads(line)
-                if r.get("uuid"):
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and r.get("uuid"):
                     by[r["uuid"]] = r
     except FileNotFoundError:
         pass
@@ -1182,10 +1324,12 @@ def merge_records(incoming, source="", force_conflicts=False):
     winners = []
     conflicts = _sync_cfg().setdefault("conflicts", [])
     for r in incoming:
-        u = r.get("uuid")
-        if not u or not r.get("ts"):
+        if isinstance(r, dict):
+            normalize_record_type(r)
+        if not _valid_record(r):
             stats["ignored"] += 1
             continue
+        u = r["uuid"]
         cur = local.get(u)
         if cur is None:
             winners.append(r)
@@ -1252,20 +1396,39 @@ def export_package_bytes():
     return _gz.compress(("\n".join(lines) + "\n").encode("utf-8"))
 
 
+def _valid_record(r):
+    """外部记录的必需字段白名单：uuid/ts/type/amount 缺一不可，其余字段宽松兼容历史数据。"""
+    return (isinstance(r, dict) and bool(r.get("uuid")) and bool(r.get("ts"))
+            and "type" in r and "amount" in r)
+
+
 def parse_package(data):
-    """解析同步包（gz 或明文 jsonl），返回 (meta, records)。"""
+    """解析同步包（gz 或明文 jsonl），返回 (meta, records)。
+    限制解压后大小与行数，坏行按 load_records 的策略跳过，避免损坏/恶意包打挂服务。"""
     import gzip as _gz
     if data[:2] == b"\x1f\x8b":
-        data = _gz.decompress(data)
+        try:
+            data = _gz.decompress(data)
+        except (OSError, EOFError, ValueError) as ex:
+            raise ValueError("同步包解压失败：" + str(ex))
+    if len(data) > MAX_PACKAGE:
+        raise ValueError(f"同步包解压后过大（{len(data)} 字节，上限 {MAX_PACKAGE}）")
     meta, recs = {}, []
-    for line in data.decode("utf-8").splitlines():
+    for ln, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+        if ln > MAX_PACKAGE_LINES:
+            raise ValueError("同步包行数超过上限")
         line = line.strip()
         if not line:
             continue
-        r = json.loads(line)
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
         if r.get("kind") == "sync-meta":
             meta = r
-        elif r.get("uuid"):
+        elif _valid_record(r):
             recs.append(r)
     return meta, recs
 
@@ -1367,9 +1530,10 @@ def sync_now(push=True):
             fn = href.rstrip("/").rsplit("/", 1)[-1]
             if not fn.endswith(".jsonl.gz"):
                 continue
+            key = _uq(fn)
             url = href if href.startswith("http") else dav.split("/")[0] + "//" + dav.split("/")[2] + href
-            found[_uq(fn)] = url
-            if fn in seen or fn.startswith(my_prefix):
+            found[key] = url
+            if key in seen or key.startswith(my_prefix):
                 continue
             code, data = _webdav_req("GET", url, user, password)
             meta, recs = parse_package(data)
@@ -1378,7 +1542,7 @@ def sync_now(push=True):
             st = merge_records(recs, source=fn)
             for k in total:
                 total[k] += st[k]
-            seen.add(_uq(fn))
+            seen.add(key)
             pulled += 1
         if push:
             name = _package_name()
@@ -1441,8 +1605,7 @@ _auto_sync = {"sig": None, "dirty_at": 0.0, "last_pull": 0.0, "last_error": ""}
 
 def _data_sig():
     try:
-        st = os.stat(DATA_FILE)
-        return (st.st_mtime, st.st_size)
+        return _state_sig(os.stat(DATA_FILE))
     except OSError:
         return None
 
@@ -1473,8 +1636,22 @@ def _auto_sync_run(push):
         _auto_sync["last_pull"] = time.time()
         sync_now(push=push)
         _auto_sync["last_error"] = ""
+        try:
+            _c = _sync_cfg()
+            if _c.get("last_sync_error"):
+                _c["last_sync_error"] = ""
+                save_config()
+        except Exception:
+            pass
     except Exception as ex:
         _auto_sync["last_error"] = str(ex)
+        try:
+            _c = _sync_cfg()
+            if _c.get("last_sync_error") != str(ex):
+                _c["last_sync_error"] = str(ex)
+                save_config()
+        except Exception:
+            pass
     finally:
         # 拉取合并也会改记录文件，标记成已同步，避免紧接着白推一次
         _auto_sync["sig"] = _data_sig()
@@ -1486,9 +1663,10 @@ def auto_sync_loop():
     _auto_sync["sig"] = _data_sig()
     while True:
         try:
-            auto_sync_tick()
-        except Exception:
-            pass
+            with _state_lock:
+                auto_sync_tick()
+        except Exception as ex:
+            print(f"自动同步轮次失败：{ex}", file=sys.stderr)
         time.sleep(5)
 
 
@@ -1799,9 +1977,11 @@ def maybe_auto_check_conflicts():
 
 
 def money(x):
+    """金额展示统一走 Decimal 量化到分，避免 float 二进制误差在 0.005 边界抖动。"""
     try:
-        v=float(x); return f"{0.0 if abs(v)<0.005 else v:.2f}"
-    except (TypeError, ValueError):
+        v = dec(x).quantize(CENT, rounding=ROUND_HALF_UP)
+        return f"{ZERO if abs(v) < EPS else v:.2f}"
+    except (TypeError, ValueError, ArithmeticError):
         return "0.00"
 
 
@@ -1840,11 +2020,11 @@ def billing_cycle(account, ym):
         start = date(y, m, 1)
         end = (date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)) - timedelta(days=1)
         return start, end
-    end = date(y, m, min(d, 28 if m == 2 else 30 if m in (4, 6, 9, 11) else 31))
+    end = date(y, m, min(d, calendar.monthrange(y, m)[1]))
     # 周期起点 = 上月账单日 + 1 天
     pm_y, pm_m = (y - 1, 12) if m == 1 else (y, m - 1)
     pm_d = STMT_DAY.get(account, d)
-    pm_end = date(pm_y, pm_m, min(pm_d, 28 if pm_m == 2 else 30 if pm_m in (4, 6, 9, 11) else 31))
+    pm_end = date(pm_y, pm_m, min(pm_d, calendar.monthrange(pm_y, pm_m)[1]))
     start = pm_end + timedelta(days=1)
     return start, end
 
@@ -1853,19 +2033,19 @@ def acct_delta(r, name):
     """一笔记录对某账户余额的增减（口径同账户页）：支出减（退款加回）、收入加、
     转账/借出/收款/还款 account->account2；借入 account 是债权人
     （backfill-db 的专用现金3 相反）；利息已拆独立支出行，不扣 interest 字段。"""
-    amt = float(r["amount"])
-    a, a2, t = r.get("account") or "", r.get("account2") or "", r["type"]
+    amt = dec(r["amount"])
+    a, a2, t = r.get("account") or "", r.get("account2") or "", effective_type(r)
     if t == "支出":
-        return (amt if is_refund(r) else -amt) if a == name else 0.0
+        return (amt if is_refund(r) else -amt) if a == name else ZERO
     if t == "收入":
-        return amt if a == name else 0.0
+        return amt if a == name else ZERO
     if t in ("转账", "借出", "收款", "还款"):
-        return (-amt if a == name else 0.0) + (amt if a2 == name else 0.0)
+        return (-amt if a == name else ZERO) + (amt if a2 == name else ZERO)
     if t == "借入":
         if r.get("source") == "backfill-db" and a == "专用现金3":
-            return (amt if a == name else 0.0) + (-amt if a2 == name else 0.0)
-        return (amt if a2 == name else 0.0) + (-amt if a == name else 0.0)
-    return 0.0
+            return (amt if a == name else ZERO) + (-amt if a2 == name else ZERO)
+        return (amt if a2 == name else ZERO) + (-amt if a == name else ZERO)
+    return ZERO
 
 
 
@@ -1877,14 +2057,14 @@ def sort_accounts(names, recs):
         for a in {r.get("account") or "", r.get("account2") or ""}:
             if not a:
                 continue
-            bal[a] = bal.get(a, 0.0) + acct_delta(r, a)
+            bal[a] = bal.get(a, ZERO) + acct_delta(r, a)
             if r.get("ts", "") > last.get(a, ""):
                 last[a] = r["ts"]
     # ts 字符串倒序：用负序技巧——先按名字升序，再依次稳定排序
     out = sorted(names)
-    out.sort(key=lambda a: -abs(bal.get(a, 0.0)))
+    out.sort(key=lambda a: -abs(bal.get(a, ZERO)))
     out.sort(key=lambda a: last.get(a, ""), reverse=True)
-    out.sort(key=lambda a: 0 if abs(bal.get(a, 0.0)) >= 0.005 else 1)
+    out.sort(key=lambda a: 0 if abs(bal.get(a, ZERO)) >= EPS else 1)
     return out
 
 # ---------------- xlsx 导出（标准库 zipfile 手写最小 Open XML） ----------------
@@ -1964,7 +2144,7 @@ ENTITY_KINDS = {"account": "账户", "ledger": "账本", "category": "类别",
 ENTITY_SECTION = {"account": "accounts", "ledger": "ledgers", "category": "cats",
                   "merchant": "merchants", "member": "members", "tag": "tags"}
 CAT_KINDS = {"expense1": "支出大类", "expense2": "支出小类", "income": "收入类别",
-             "transfer": "转账类别", "loan": "借贷类别"}
+             "transfer": "转账类别"}
 _CUSTOM_KEY = {"account": "custom_accounts", "merchant": "merchants",
                "member": "members", "tag": "tags"}
 
@@ -2013,7 +2193,7 @@ def _cat_entities(recs):
         add("expense1", "", big)
         for s in subs or []:
             add("expense2", big, s)
-    for kind in ("income", "transfer", "loan"):
+    for kind in ("income", "transfer"):
         for s in cfg.get(kind) or []:
             add(kind, "", s)
     for r in recs:
@@ -2025,10 +2205,11 @@ def _cat_entities(recs):
                 add("expense2", r.get("cat1") or "", r["cat2"])
         elif t == "收入" and r.get("cat2"):
             add("income", "", r["cat2"])
-        elif t == "转账" and r.get("cat2"):
-            add("transfer", "", r["cat2"])
-        elif t in ("借入", "借出", "还款", "收款"):
-            add("loan", "", t)
+        elif t == "转账":
+            if (r.get("cat1") or "") in LOAN_TYPES:
+                add("transfer", "借贷", r["cat1"])
+            if r.get("cat2"):
+                add("transfer", "", r["cat2"])
     return out
 
 
@@ -2078,9 +2259,9 @@ def _rec_matches(r, e):
         if ck == "income":
             return r.get("type") == "收入" and (r.get("cat2") or "") == name
         if ck == "transfer":
+            if e.get("parent") == "借贷":
+                return r.get("type") == "转账" and (r.get("cat1") or "") == name
             return r.get("type") == "转账" and (r.get("cat2") or "") == name
-        if ck == "loan":
-            return r.get("type") == name
     return False
 
 
@@ -2119,10 +2300,9 @@ def _transform_rec(r, src, dst):
         elif ck == "expense2":
             nr["cat1"] = dst["parent"]
             nr["cat2"] = dname
+        elif ck == "transfer" and src.get("parent") == "借贷":
+            nr["cat1"] = dname
         elif ck in ("income", "transfer"):
-            nr["cat2"] = dname
-        elif ck == "loan":
-            nr["type"] = dname
             nr["cat2"] = dname
     nr["updated_at"] = now_str()
     return nr
@@ -2144,9 +2324,10 @@ def _batch_apply(recs, src, dst):
     if not changed:
         return 0
     before_n = len(recs)
-    before_amt = round(sum(float(r["amount"]) for r in recs), 2)
-    assert round(sum(float(r["amount"]) for r in changed), 2) == \
-        round(sum(float(r["amount"]) for r in recs if _rec_matches(r, src)), 2)
+    before_amt = fnum(sum(dec(r["amount"]) for r in recs))
+    if fnum(sum(dec(r["amount"]) for r in changed)) != \
+        fnum(sum(dec(r["amount"]) for r in recs if _rec_matches(r, src))):
+        raise ValueError("迁移金额校验失败，未写入任何数据")
     backup_data("migrate")
     with _lock:
         os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
@@ -2157,7 +2338,7 @@ def _batch_apply(recs, src, dst):
             os.fsync(f.fileno())
         after = load_records(force=True)
     if len(after) != before_n or \
-            round(sum(float(r["amount"]) for r in after), 2) != before_amt:
+            fnum(sum(dec(r["amount"]) for r in after)) != before_amt:
         raise ValueError("迁移后校验失败（笔数/金额变化），已保留备份，请检查")
     return len(changed)
 
@@ -2232,7 +2413,7 @@ def _rename_in_config(src, new):
             subs = (cats.get("expense") or {}).get(src["parent"]) or []
             if name in subs:
                 subs[subs.index(name)] = new
-        elif ck in ("income", "transfer", "loan"):
+        elif ck in ("income", "transfer"):
             lst = cats.get(ck) or []
             if name in lst:
                 lst[lst.index(name)] = new
@@ -2245,8 +2426,8 @@ def rename_entity(recs, src, new):
         raise ValueError("新名字不能为空")
     if new == src["name"]:
         raise ValueError("新名字和原来一样")
-    if src["kind"] == "category" and src["cat_kind"] == "loan":
-        raise ValueError("借贷类别对应记账类型，不能改名；可迁移数据后删除")
+    if src["kind"] == "category" and src.get("parent") == "借贷":
+        raise ValueError("借入/借出/还款/收款是转账的固定细分，不能改名；可迁移数据后删除")
     dst = dict(src, name=new)
     if _entity_exists(recs, dst):
         raise ValueError(f"已经有同名的了：{new}（想合并请用数据迁移）")
@@ -2285,7 +2466,7 @@ def add_entity(recs, kind, name, group="", cat_kind="", parent=""):
             if not parent:
                 raise ValueError("支出小类要选所属大类")
             cats.setdefault("expense", {}).setdefault(parent, []).append(name)
-        elif cat_kind in ("income", "transfer", "loan"):
+        elif cat_kind in ("income", "transfer"):
             cats.setdefault(cat_kind, []).append(name)
         else:
             raise ValueError("请选择类别类型")
@@ -2361,7 +2542,7 @@ def delete_entity(recs, src, target=None):
             subs = (cats.get("expense") or {}).get(src["parent"]) or []
             if name in subs:
                 subs.remove(name)
-        elif ck in ("income", "transfer", "loan"):
+        elif ck in ("income", "transfer"):
             lst = cats.get(ck) or []
             if name in lst:
                 lst.remove(name)
@@ -2420,7 +2601,7 @@ def restore_trash(entry_id):
             subs = cats.setdefault("expense", {}).setdefault(data.get("parent", ""), [])
             if name not in subs:
                 subs.append(name)
-        elif ck in ("income", "transfer", "loan"):
+        elif ck in ("income", "transfer"):
             if name not in cats.setdefault(ck, []):
                 cats[ck].append(name)
     CONFIG["trash"] = [x for x in entries if x.get("id") != entry_id]
@@ -2505,9 +2686,9 @@ def record_to_row(r, by_uuid=None):
         _o = by_uuid.get(r["refund_of"])
         if _o:
             _rf = f"{_o['ts'][:10]} {cat_label(_o)} ¥{money(_o['amount'])}"
-    return [r["ts"], r["ledger"], r["type"], r.get("cat1", ""), r.get("cat2", ""),
-            round(float(r["amount"]), 2),
-            round(float(r["interest"]), 2) if r.get("interest") is not None else "",
+    return [r["ts"], r["ledger"], effective_type(r), r.get("cat1", ""), r.get("cat2", ""),
+            fnum(r["amount"]),
+            fnum(r["interest"]) if r.get("interest") is not None else "",
             r.get("account", ""), r.get("account2") or "", r.get("merchant", ""),
             " ".join(r.get("tags") or ""),
             r.get("note", ""), r.get("member", ""),
@@ -3317,11 +3498,13 @@ def month_options(recs, cur):
 def cat_label(r):
     """分类显示：大类/小类；只有一个时不带斜杠；都没有时按类型给个默认名。"""
     c1, c2 = r.get("cat1") or "", r.get("cat2") or ""
+    if c1 and c1 == c2:
+        return c1
     if c1 and c2:
         return c1 + "/" + c2
     if c1 or c2:
         return c1 or c2
-    return "转账" if r["type"] == "转账" else ("未分类" if r["type"] == "支出" else r["type"])
+    return "未分类" if r["type"] == "支出" else effective_type(r)
 
 
 def reimburse_status(r):
@@ -3359,7 +3542,7 @@ def refund_map(recs):
 
 def exp_amount(r):
     """一笔支出对合计的贡献：普通支出 +amount，退款记录 −amount（退款冲减支出，账单按净额对）。"""
-    a = float(r["amount"])
+    a = dec(r["amount"])
     return -a if is_refund(r) else a
 
 
@@ -3397,7 +3580,7 @@ def amt_cls_sign(r):
     """金额着色类与符号：支出红−、收入绿+、退款青+、转账/借贷蓝（借入/收款+、借出/还款−、转账无符号）。"""
     if is_refund(r):
         return "refund", "+"
-    t = r["type"]
+    t = effective_type(r)
     if t == "支出":
         return "exp", "−"
     if t == "收入":
@@ -3434,7 +3617,7 @@ def record_row(r, show_ledger=False, refunds=None):
            if show_ledger else "")
     return (f'<tr class="{cls}" data-href="/record?id={r["uuid"]}" '
             f'onclick="location.href=this.dataset.href" title="点行查看">'
-            f'<td class="c-date">{esc(r["ts"])}</td>{led}<td class="c-type">{esc(r["type"])}</td>'
+            f'<td class="c-date">{esc(r["ts"])}</td>{led}<td class="c-type">{esc(effective_type(r))}</td>'
             f'<td class="c-cat">{esc(cat)}</td><td class="num c-amt">{_amt_cell}</td>'
             f'<td class="c-acct">{esc(acct)}</td><td class="c-note">{note}</td>'
             f'<td class="hide-m c-member">{_member}</td>'
@@ -3452,7 +3635,7 @@ def cat_color(name):
 def rec_card(r, show_ledger=False, refunds=None):
     """一条记录的手机卡片：一行一个，分类圆点 + 金额 + 账户备注，手机上代替表格。"""
     cat = cat_label(r)
-    dot = (r.get("cat2") or r.get("cat1") or r["type"])[:1]
+    dot = (r.get("cat2") or r.get("cat1") or effective_type(r))[:1]
     cls, sign = amt_cls_sign(r)
     acct = r.get("account", "") + ((" → " + r["account2"]) if r.get("account2") else "")
     sub = esc(acct)
@@ -3500,13 +3683,108 @@ def table(recs, show_ledger=False):
             '<div class="rec-cards">' + "".join(rec_card(r, show_ledger, rm) for r in recs) + "</div>")
 
 
+class _BadRequest(Exception):
+    """已向客户端回过 400 的非法请求，外层不再重复响应。"""
+
+
+def _multipart_boundary(ctype):
+    """从 Content-Type 取 boundary，拒绝空/超长/含分隔符的畸形值。"""
+    m = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', ctype, re.I)
+    if not m:
+        return None
+    b = m.group(1) or m.group(2) or ""
+    if not b or len(b) > 200 or any(c in b for c in "\r\n\\"):
+        return None
+    return b.encode("latin-1", errors="replace")
+
+
+def _iter_multipart(raw, boundary):
+    """按 CRLF--boundary 精确切分，分隔用 CRLF 由分隔符消耗，不误删 part 体尾部内容。
+    产出 (name, filename|None, content_type, bytes)。"""
+    delim = b"\r\n--" + boundary
+    for i, part in enumerate(raw.split(delim)):
+        if i == 0:
+            prefix = b"--" + boundary + b"\r\n"
+            if not part.startswith(prefix):
+                continue
+            part = part[len(prefix):]
+        elif part.startswith(b"\r\n"):
+            part = part[2:]
+        if part.startswith(b"--"):
+            break  # 结束边界
+        head, sep, body = part.partition(b"\r\n\r\n")
+        if not sep:
+            continue
+        cd, ct = "", ""
+        for _line in head.decode("latin-1", errors="replace").split("\r\n"):
+            if _line.lower().startswith("content-disposition:"):
+                cd = _line.split(":", 1)[1].strip()
+            elif _line.lower().startswith("content-type:"):
+                ct = _line.split(":", 1)[1].strip()
+        nm = re.search(r'name="([^"]*)"', cd)
+        if not nm:
+            continue
+        fn = re.search(r'filename="([^"]*)"', cd)
+        yield nm.group(1), (fn.group(1) if fn else None), ct, body
+
+
+def _safe_upload_name(fn):
+    return (bool(fn) and "\\" not in fn and "/" not in fn
+            and ".." not in fn and not fn.startswith("."))
+
+
+def _serialized(fn):
+    """整个请求在 _state_lock 内执行，并统一兜底异常，避免非法输入直接断连。"""
+    @functools.wraps(fn)
+    def wrapper(self, *a, **kw):
+        with _state_lock:
+            try:
+                return fn(self, *a, **kw)
+            except _BadRequest:
+                return  # _bad_request 已回过 400
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except ValueError as ex:
+                print(f"{fn.__name__} 非法输入：{ex}", file=sys.stderr)
+                try:
+                    _b = ("请求参数不合法：" + str(ex)).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(_b)))
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(_b)
+                except Exception:
+                    pass
+            except Exception as ex:
+                print(f"{fn.__name__} 请求处理失败：{ex}", file=sys.stderr)
+                try:
+                    _b = "服务器处理请求时出错，请返回上一页重试".encode("utf-8")
+                    self.send_response(500)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(_b)))
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(_b)
+                except Exception:
+                    pass
+    return wrapper
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        pass
+        try:
+            sys.stderr.write(f"{self.log_date_time_string()} {self.address_string()} "
+                             f"{fmt % args}\n")
+        except Exception:
+            pass
 
     def _send(self, body, ctype="text/html; charset=utf-8", fname=None):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Length", str(len(body)))
         if fname:
             self.send_header("Content-Disposition",
@@ -3518,12 +3796,38 @@ class Handler(BaseHTTPRequestHandler):
     def _redirect(self, url):
         self.send_response(303)
         self.send_header("Location", url)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
 
-    def _read_form(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        return parse_qs(self.rfile.read(n).decode("utf-8"))
+    def _bad_request(self, msg):
+        _b = ("请求不合法：" + msg).encode("utf-8")
+        self.send_response(400)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(_b)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(_b)
+        raise _BadRequest(msg)
 
+    def _read_body(self):
+        """按 Content-Length 读请求体，统一做长度上限与异常处理。"""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            self._bad_request("Content-Length 不合法")
+        if n < 0 or n > MAX_BODY:
+            self._bad_request("请求体过大或长度不合法")
+        data = self.rfile.read(n)
+        if len(data) != n:
+            self._bad_request("请求体不完整")
+        return data
+
+    def _read_form(self):
+        return parse_qs(self._read_body().decode("utf-8", errors="replace"))
+
+    @_serialized
     def do_GET(self):
         _p = urlparse(self.path).path
         if (_p == "/month" or _p.startswith("/settings/sync")) \
@@ -3576,7 +3880,7 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/sync/export":
             self._send(export_package_bytes(), "application/gzip", _package_name())
         elif u.path.startswith("/attach/"):
-            _fn = u.path[len("/attach/"):]
+            _fn = unquote(u.path[len("/attach/"):])
             _p = _attach_path(_fn)
             if _p and os.path.isfile(_p):
                 with open(_p, "rb") as _f:
@@ -3602,15 +3906,15 @@ class Handler(BaseHTTPRequestHandler):
         rows = [r for r in lrecs if r["ts"].startswith(ym)]
         rows.sort(key=lambda r: r["ts"], reverse=True)
         exp = sum(exp_amount(r) for r in rows if r["type"] == "支出")
-        refund = sum(float(r["amount"]) for r in rows if is_refund(r))
+        refund = sum(dec(r["amount"]) for r in rows if is_refund(r))
         refund_note = f"（含退款 ¥{money(refund)}）" if refund else ""
-        inc = sum(float(r["amount"]) for r in rows if r["type"] == "收入")
-        other_in = sum(float(r["amount"]) for r in rows if r["type"] in ("收款", "借入"))
-        other_out = sum(float(r["amount"]) for r in rows if r["type"] in ("借出", "还款"))
+        inc = sum(dec(r["amount"]) for r in rows if r["type"] == "收入")
+        other_in = sum(dec(r["amount"]) for r in rows if effective_type(r) in ("收款", "借入"))
+        other_out = sum(dec(r["amount"]) for r in rows if effective_type(r) in ("借出", "还款"))
         # 「还款」口径：除借贷还款（type=还款）外，转账进入信用卡账户的也算还信用卡
         _cc_accts = {a for a, g in CONFIG.get("account_groups", {}).items() if g == "信用卡"}
-        other_out += sum(float(r["amount"]) for r in rows
-                         if r["type"] == "转账"
+        other_out += sum(dec(r["amount"]) for r in rows
+                         if effective_type(r) == "转账"
                          and (r.get("account2") or "") in _cc_accts)
         body = (f'<form method="get" action="/month">'
                 f'<input type="hidden" name="ledger" value="{esc(ledger)}">'
@@ -3673,8 +3977,8 @@ class Handler(BaseHTTPRequestHandler):
             hid = hidden_accounts()
             names = [a for a in settings_accounts(recs) if a not in DELETED_ACCOUNTS]
             cycles = {a: billing_cycle(a, ym) for a in names}
-            agg = {a: {"n": 0, "exp": 0.0, "refund": 0.0, "inc": 0.0, "tin": 0.0,
-                       "tout": 0.0, "in": 0.0, "out": 0.0, "endbal": 0.0}
+            agg = {a: {"n": 0, "exp": ZERO, "refund": ZERO, "inc": ZERO, "tin": ZERO,
+                       "tout": ZERO, "in": ZERO, "out": ZERO, "endbal": ZERO}
                    for a in names}
             for r in recs:
                 d = r["ts"][:10]
@@ -3696,13 +4000,13 @@ class Handler(BaseHTTPRequestHandler):
                     if r["type"] == "支出" and r.get("account") == a:
                         g["exp"] += exp_amount(r)
                         if is_refund(r):
-                            g["refund"] += float(r["amount"])
+                            g["refund"] += dec(r["amount"])
                     elif r["type"] == "收入" and r.get("account") == a:
-                        g["inc"] += float(r["amount"])
+                        g["inc"] += dec(r["amount"])
                     if r.get("account2") == a:
-                        g["tin"] += float(r["amount"])
-                    if r.get("account") == a and r["type"] in ("转账", "还款", "借出"):
-                        g["tout"] += float(r["amount"])
+                        g["tin"] += dec(r["amount"])
+                    if r.get("account") == a and effective_type(r) in ("转账", "还款", "借出"):
+                        g["tout"] += dec(r["amount"])
             with_data = [a for a in names if agg[a]["n"]]
             without = [a for a in names if not agg[a]["n"]]
             # 按金额（支出/收入/转入转出合计）排，金额相同看笔数
@@ -3739,9 +4043,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     main = f'转入 ¥{money(g["tin"])} / 转出 ¥{money(g["tout"])}'
                 is_card = acct_group(a) == "信用卡"
-                endshown = (-g["endbal"] if is_card else g["endbal"]) + 0.0
-                if abs(endshown) < 0.005:
-                    endshown = 0.0
+                endshown = (-g["endbal"] if is_card else g["endbal"]) + ZERO
+                if abs(endshown) < EPS:
+                    endshown = ZERO
                 endlabel = "欠款" if is_card else "余额"
                 return (f'<a class="app-row bill-row" href="/billing?account={quote(a)}&ym={ym}">'
                         f'{acct_badge(a)}<span class="mid"><span class="nm">{esc(a)}</span>'
@@ -3808,19 +4112,19 @@ class Handler(BaseHTTPRequestHandler):
                 if start.isoformat() <= r["ts"][:10] <= end.isoformat()
                 and (r.get("account") == account or r.get("account2") == account)]
         if typ:
-            rows = [r for r in rows if r["type"] == typ]
+            rows = [r for r in rows if effective_type(r) == typ]
         if member:
             rows = [r for r in rows if r.get("member", "") == member]
         rows.sort(key=lambda r: r["ts"], reverse=True)
         exp = sum(exp_amount(r) for r in rows
                   if r["type"] == "支出" and r.get("account") == account)
-        refund = sum(float(r["amount"]) for r in rows
+        refund = sum(dec(r["amount"]) for r in rows
                      if is_refund(r) and r.get("account") == account)
-        inc = sum(float(r["amount"]) for r in rows
+        inc = sum(dec(r["amount"]) for r in rows
                   if r["type"] == "收入" and r.get("account") == account)
-        tin = sum(float(r["amount"]) for r in rows if r.get("account2") == account)
-        tout = sum(float(r["amount"]) for r in rows
-                   if r.get("account") == account and r["type"] in ("转账", "还款", "借出"))
+        tin = sum(dec(r["amount"]) for r in rows if r.get("account2") == account)
+        tout = sum(dec(r["amount"]) for r in rows
+                   if r.get("account") == account and effective_type(r) in ("转账", "还款", "借出"))
         # 筛选区（折叠）：账户可搜索切换，点选即提交，标题与数据始终一致
         vis = visible_accounts(recs)
         acct_count = {}
@@ -3841,7 +4145,7 @@ class Handler(BaseHTTPRequestHandler):
                            for v, lbl in (("billing", "账单月"), ("month", "自然月"),
                                           ("custom", "自定义")))
         tyopts = '<option value="">全部</option>' + "".join(
-            f'<option{" selected" if t == typ else ""}>{t}</option>' for t in TYPES)
+            f'<option{" selected" if t == typ else ""}>{t}</option>' for t in SEMANTIC_TYPES)
         members = sorted({x.get("member", "") for x in recs if x.get("member")}
                          | set(CONFIG.get("members", [])))
         if DEFAULT_MEMBER and DEFAULT_MEMBER not in members:
@@ -3927,11 +4231,11 @@ class Handler(BaseHTTPRequestHandler):
             if not r.get("ts") or len(r["ts"]) < 7:
                 continue  # 防御：时间戳为空/异常的记录不进月度统计
             m = r["ts"][:7]
-            e = by_month.setdefault(m, [0.0, 0.0])
+            e = by_month.setdefault(m, [ZERO, ZERO])
             if r["type"] == "支出":
                 e[0] += exp_amount(r)
             elif r["type"] == "收入":
-                e[1] += float(r["amount"])
+                e[1] += dec(r["amount"])
         _cat1_total = {}
         _cat1_sub = {}  # cat1 -> {cat2 -> amount}
         _sorted_c1 = []
@@ -3945,11 +4249,11 @@ class Handler(BaseHTTPRequestHandler):
                 _c1 = r.get("cat1") or "未分类"
                 _c2 = r.get("cat2") or ""
                 _amt = exp_amount(r)
-                _cat1_total[_c1] = _cat1_total.get(_c1, 0.0) + _amt
+                _cat1_total[_c1] = _cat1_total.get(_c1, ZERO) + _amt
                 _cat1_sub.setdefault(_c1, {})
-                _cat1_sub[_c1][_c2] = _cat1_sub[_c1].get(_c2, 0.0) + _amt
-        cat_total = sum(_cat1_total.values()) or 1.0
-        cat_max = max(_cat1_total.values()) if _cat1_total else 0.0
+                _cat1_sub[_c1][_c2] = _cat1_sub[_c1].get(_c2, ZERO) + _amt
+        cat_total = sum(_cat1_total.values()) or ONE
+        cat_max = max(_cat1_total.values()) if _cat1_total else ZERO
         _sorted_c1 = sorted(_cat1_total.items(), key=lambda kv: -kv[1])
         _pal = ["#f97316", "#14b8a6", "#3b82f6", "#a855f7", "#ec4899", "#eab308", "#22c55e", "#64748b"]
         def _dot(s, _cache={}):
@@ -3963,7 +4267,7 @@ class Handler(BaseHTTPRequestHandler):
         for _i, (_c1, _tot) in enumerate(_sorted_c1):
             _open = " open" if _i == 0 else ""
             _pc1 = _tot / cat_total * 100
-            _max_sub = max(_cat1_sub[_c1].values()) if _cat1_sub[_c1] else 0.0
+            _max_sub = max(_cat1_sub[_c1].values()) if _cat1_sub[_c1] else ZERO
             _sub_html = "".join(
                 f'<tr class="cat-row cat-sub"><td style="padding-left:28px;border:none">'
                 f'<div style="display:flex;align-items:center;gap:8px">'
@@ -3995,9 +4299,9 @@ class Handler(BaseHTTPRequestHandler):
         for r in lrecs:
             if r["ts"].startswith(ym) and r["type"] == "支出":
                 for t in (r.get("tags") or []):
-                    tags[t] = tags.get(t, 0.0) + exp_amount(r)
-        tag_total = sum(tags.values()) or 1.0
-        tag_max = max(tags.values()) if tags else 0.0
+                    tags[t] = tags.get(t, ZERO) + exp_amount(r)
+        tag_total = sum(tags.values()) or ONE
+        tag_max = max(tags.values()) if tags else ZERO
         trows = "".join(
             f"<tr class=\"cat-row\"><td><span class=\"tag-pill\">{esc(t)}</span>"
             f"<div class=\"bar-wrap\"><div class=\"bar exp\" style=\"width:{(v / tag_max * 100) if tag_max else 0:.1f}%\"></div></div></td>"
@@ -4007,9 +4311,9 @@ class Handler(BaseHTTPRequestHandler):
         merchs = {}
         for r in lrecs:
             if r["ts"].startswith(ym) and r["type"] == "支出" and (r.get("merchant") or ""):
-                merchs[r["merchant"]] = merchs.get(r["merchant"], 0.0) + exp_amount(r)
-        merch_total = sum(merchs.values()) or 1.0
-        merch_max = max(merchs.values()) if merchs else 0.0
+                merchs[r["merchant"]] = merchs.get(r["merchant"], ZERO) + exp_amount(r)
+        merch_total = sum(merchs.values()) or ONE
+        merch_max = max(merchs.values()) if merchs else ZERO
         mchrows = "".join(
             f"<tr class=\"cat-row\"><td>{esc(m)}<div class=\"bar-wrap\">"
             f"<div class=\"bar\" style=\"width:{(v / merch_max * 100) if merch_max else 0:.1f}%\"></div></div></td>"
@@ -4017,13 +4321,13 @@ class Handler(BaseHTTPRequestHandler):
             for m, v in sorted(merchs.items(), key=lambda kv: -kv[1])[:10])
         # 支出趋势（近 12 个月，纯 CSS 柱状图）
         months12 = sorted(by_month.items())[-12:]
-        tmax = max((v[0] for _, v in months12), default=0.0) or 1.0
+        tmax = max((v[0] for _, v in months12), default=ZERO) or ONE
         trend = ('<div class="trend">' + "".join(
             f'<div class="col"><div class="bar" style="height:{v[0] / tmax * 100:.1f}%"></div>'
             f'<div class="lbl">{m[5:7]}月</div></div>' for m, v in months12) + "</div>")
         # 当月摘要卡 + 月卡（本月支出大卡：橙色渐变 + 大字金额）
-        m_exp, m_inc = by_month.get(ym, [0.0, 0.0])
-        m_refund = sum(float(r["amount"]) for r in lrecs if r["ts"].startswith(ym) and is_refund(r))
+        m_exp, m_inc = by_month.get(ym, [ZERO, ZERO])
+        m_refund = sum(dec(r["amount"]) for r in lrecs if r["ts"].startswith(ym) and is_refund(r))
         refund_note = f"（含退款 ¥{money(m_refund)}）" if m_refund else ""
         month_card = (
             f'<div class="hero"><div class="k">{ym} · {esc(ledger_label(ledger))} 本月支出</div>'
@@ -4031,7 +4335,7 @@ class Handler(BaseHTTPRequestHandler):
             f'<div class="sub">本月收入 <b>¥{money(m_inc)}</b>　结余 <b>¥{money(m_inc - m_exp)}</b>{refund_note}</div></div>'
         )
         pend = [r for r in lrecs if r["type"] == "支出" and reimburse_status(r) == 1]
-        pend_total = sum(float(r["amount"]) for r in pend)
+        pend_total = sum(dec(r["amount"]) for r in pend)
         pend_line = (f'<a class="pend-card" href="/reimburse"><span class="ic">报</span>'
                      f'<span class="mid"><span class="nm">待报销</span>'
                      f'<span class="sub" style="display:block">{len(pend)} 笔待报销，点进报销管理</span></span>'
@@ -4044,7 +4348,7 @@ class Handler(BaseHTTPRequestHandler):
         # ---- 图表：近12月收支柱状 / 支出分类环图 / 收入构成 / 账户余额分布 ----
         _pal = ["#f97316", "#14b8a6", "#3b82f6", "#a855f7", "#ec4899", "#eab308", "#22c55e", "#64748b"]
         _m12 = sorted(by_month.items())[-12:]
-        _tmax = max([max(v) for _, v in _m12], default=0.0) or 1.0
+        _tmax = max([max(v) for _, v in _m12], default=ZERO) or ONE
         _W, _H, _base = 720, 230, 196
         _step = _W / max(len(_m12), 1)
         _bars = ""
@@ -4069,14 +4373,14 @@ class Handler(BaseHTTPRequestHandler):
         for r in lrecs:
             if r["ts"].startswith(ym) and r["type"] == "支出":
                 _k = r.get("cat1") or "未分类"
-                _cat1[_k] = _cat1.get(_k, 0.0) + exp_amount(r)
+                _cat1[_k] = _cat1.get(_k, ZERO) + exp_amount(r)
         _cat1 = {k: v for k, v in _cat1.items() if v > 0}
         _ctot = sum(_cat1.values())
         if _ctot > 0:
             _items = sorted(_cat1.items(), key=lambda kv: -kv[1])
             if len(_items) > 7:
                 _items = _items[:7] + [("其他", sum(v for _, v in _items[7:]))]
-            _acc, _segs, _leg = 0.0, [], ""
+            _acc, _segs, _leg = ZERO, [], ""
             for _i, (_k, _v) in enumerate(_items):
                 _pc = _v / _ctot * 100
                 _segs.append(f"{_pal[_i % len(_pal)]} {_acc:.2f}% {_acc + _pc:.2f}%")
@@ -4097,7 +4401,7 @@ class Handler(BaseHTTPRequestHandler):
         for r in lrecs:
             if r["ts"].startswith(ym) and r["type"] == "收入":
                 _k = r.get("cat2") or "未分类"
-                _inc[_k] = _inc.get(_k, 0.0) + float(r["amount"])
+                _inc[_k] = _inc.get(_k, ZERO) + dec(r["amount"])
         _itot = sum(_inc.values())
         if _itot > 0:
             _imax = max(_inc.values())
@@ -4112,30 +4416,30 @@ class Handler(BaseHTTPRequestHandler):
         # 账户余额分布（口径同账户页；用全量 recs，不按账本筛选，否则余额会偏小）
         _bal = {}
         for r in recs:
-            _amt = float(r["amount"])
-            _a, _a2, _t = r.get("account") or "", r.get("account2") or "", r["type"]
+            _amt = dec(r["amount"])
+            _a, _a2, _t = r.get("account") or "", r.get("account2") or "", effective_type(r)
             if _t == "支出" and _a:
-                _bal[_a] = _bal.get(_a, 0.0) + (_amt if is_refund(r) else -_amt)
+                _bal[_a] = _bal.get(_a, ZERO) + (_amt if is_refund(r) else -_amt)
             elif _t == "收入" and _a:
-                _bal[_a] = _bal.get(_a, 0.0) + _amt
+                _bal[_a] = _bal.get(_a, ZERO) + _amt
             elif _t in ("转账", "借出", "收款", "还款"):
                 if _a:
-                    _bal[_a] = _bal.get(_a, 0.0) - _amt
+                    _bal[_a] = _bal.get(_a, ZERO) - _amt
                 if _a2:
-                    _bal[_a2] = _bal.get(_a2, 0.0) + _amt
+                    _bal[_a2] = _bal.get(_a2, ZERO) + _amt
             elif _t == "借入":
                 if r.get("source") == "backfill-db" and _a == "专用现金3":
-                    _bal[_a] = _bal.get(_a, 0.0) + _amt
+                    _bal[_a] = _bal.get(_a, ZERO) + _amt
                     if _a2:
-                        _bal[_a2] = _bal.get(_a2, 0.0) - _amt
+                        _bal[_a2] = _bal.get(_a2, ZERO) - _amt
                 else:
                     if _a2:
-                        _bal[_a2] = _bal.get(_a2, 0.0) + _amt
+                        _bal[_a2] = _bal.get(_a2, ZERO) + _amt
                     if _a:
-                        _bal[_a] = _bal.get(_a, 0.0) - _amt
+                        _bal[_a] = _bal.get(_a, ZERO) - _amt
         _ignore = set(CONFIG.get("ignore_balance", []))
         # 只显示有金额的账户：阈值与 money() 一致（<0.005 显示 0.00，视为无余额），滤掉浮点误差账户
-        _pos = sorted(((a, v) for a, v in _bal.items() if v > 0.005 and a not in _ignore),
+        _pos = sorted(((a, v) for a, v in _bal.items() if v > EPS and a not in _ignore),
                       key=lambda kv: -kv[1])
         _show = _pos[:8]
         if _show:
@@ -4170,7 +4474,7 @@ class Handler(BaseHTTPRequestHandler):
                     f'<details class="cat-group"><summary class="cat-group-summary">'
                     f'<span><span class="cat-dot" style="background:#eab308"></span>{ym} 标签支出 '
                     f'<span class="muted">（{len(tags)} 个标签）</span></span>'
-                    f'<span class="cat-group-amt">¥{money(sum(tags.values())) or 0.0}<span class="muted cat-group-pc">'
+                    f'<span class="cat-group-amt">¥{money(sum(tags.values())) or ZERO}<span class="muted cat-group-pc">'
                     f'{(sum(tags.values()) / cat_total * 100) if cat_total else 0:.1f}%</span></span></summary>'
                     + (f'<table><tr><th>标签</th><th class="num">金额</th></tr>{trows or ""}</table>'
                        if tags else f'<p class="muted" style="padding:10px 14px">本月支出没有带标签的记录</p>')
@@ -4179,7 +4483,7 @@ class Handler(BaseHTTPRequestHandler):
                     f'<details class="cat-group"><summary class="cat-group-summary">'
                     f'<span><span class="cat-dot" style="background:#a855f7"></span>{ym} 商家支出 '
                     f'<span class="muted">（前 10）</span></span>'
-                    f'<span class="cat-group-amt">¥{money(sum(merchs.values())) or 0.0}<span class="muted cat-group-pc">'
+                    f'<span class="cat-group-amt">¥{money(sum(merchs.values())) or ZERO}<span class="muted cat-group-pc">'
                     f'{(sum(merchs.values()) / cat_total * 100) if cat_total else 0:.1f}%</span></span></summary>'
                     + (f'<table><tr><th>商家</th><th class="num">金额</th></tr>{mchrows or ""}</table>'
                        if merchs else f'<p class="muted" style="padding:10px 14px">本月支出没有商家信息</p>')
@@ -4190,7 +4494,7 @@ class Handler(BaseHTTPRequestHandler):
             # 服务端把两套数据都传给前端
             _cat1_items = sorted(_cat1.items(), key=lambda kv: -kv[1])
             _cat1_items7 = _cat1_items[:7] if len(_cat1_items) > 7 else _cat1_items
-            _cat1_other = sum(v for _, v in _cat1_items[7:]) if len(_cat1_items) > 7 else 0.0
+            _cat1_other = sum(v for _, v in _cat1_items[7:]) if len(_cat1_items) > 7 else ZERO
             _cat1_js = _cat1_items7 + ([("其他", _cat1_other)] if _cat1_other > 0 else [])
             # 完整小类数据（按 cat1 分组）
             _cat2_by_cat1 = {}
@@ -4200,7 +4504,7 @@ class Handler(BaseHTTPRequestHandler):
                     _c2 = r.get("cat2") or "未分类"
                     _amt = exp_amount(r)
                     _cat2_by_cat1.setdefault(_c1, {})
-                    _cat2_by_cat1[_c1][_c2] = _cat2_by_cat1[_c1].get(_c2, 0.0) + _amt
+                    _cat2_by_cat1[_c1][_c2] = _cat2_by_cat1[_c1].get(_c2, ZERO) + _amt
             cat_toggle_js = f"""
 <script>
 (function(){{
@@ -4327,9 +4631,9 @@ class Handler(BaseHTTPRequestHandler):
             rows = [r for r in rows if r["ledger"] == ledger]
         if _t:
             if _t == "借贷":
-                rows = [r for r in rows if r.get("type", "") in ("借入", "借出", "还款", "收款")]
+                rows = [r for r in rows if effective_type(r) in LOAN_TYPES]
             else:
-                rows = [r for r in rows if r.get("type", "") == _t]
+                rows = [r for r in rows if effective_type(r) == _t]
         if start:
             rows = [r for r in rows if r.get("ts", "")[:10] >= start]
         if end:
@@ -4342,19 +4646,19 @@ class Handler(BaseHTTPRequestHandler):
             rows = [r for r in rows if r.get("reimburse")]
         if q:
             try:
-                qamt = float(q)
+                qamt = dec(q)
             except ValueError:
                 qamt = None
             ql = q.lower()
             rows = [r for r in rows
-                    if ql in ((r.get("type") or "") +
-                              (" 借贷" if r.get("type") in ("借入", "借出", "还款", "收款") else "") +
+                    if ql in (effective_type(r) +
+                              (" 借贷" if effective_type(r) in LOAN_TYPES else "") +
                               (r.get("note") or "") + (r.get("merchant") or "") +
                               " ".join(r.get("tags") or []) +
                               (r.get("cat1") or "") + (r.get("cat2") or "") +
                               (r.get("member") or "") + (r.get("account") or "") +
                               (r.get("account2") or "")).lower()
-                    or (qamt is not None and abs(float(r["amount"]) - qamt) < 0.005)]
+                    or (qamt is not None and abs(dec(r["amount"]) - qamt) < EPS)]
         rows = sorted(rows, key=lambda r: r["ts"], reverse=True)
         _total = len(rows)
         rows = rows[(_page - 1) * _pagesz:_page * _pagesz]
@@ -4406,7 +4710,7 @@ class Handler(BaseHTTPRequestHandler):
         done = get("done", "") == "1"
         pend = [r for r in recs if r["type"] == "支出" and reimburse_status(r) == 1]
         pend.sort(key=lambda r: r["ts"])
-        total = sum(float(r["amount"]) for r in pend)
+        total = sum(dec(r["amount"]) for r in pend)
         done_n = [r for r in recs if r["type"] == "支出" and reimburse_status(r) == 2]
         if pend:
             def _rb_row(r):
@@ -4418,7 +4722,7 @@ class Handler(BaseHTTPRequestHandler):
                     f'<div class="app-row rb-row" id="rb-{r["uuid"]}" title="点行查看" '
                     f'onclick="location.href=\'/record?id={r["uuid"]}\'">'
                     f'<input type="checkbox" name="ids" value="{r["uuid"]}" '
-                    f'data-amt="{float(r["amount"]):.2f}" checked aria-label="勾选这笔" '
+                    f'data-amt="{fnum(r["amount"]):.2f}" checked aria-label="勾选这笔" '
                     f'onclick="event.stopPropagation()">'
                     f'<span class="mid">'
                     f'<span class="nm">{esc(cat_label(r))}</span>'
@@ -4491,15 +4795,15 @@ class Handler(BaseHTTPRequestHandler):
                 sd, due_day, est = 1, due_day or 10, not due_day
             bal_now = sum(acct_delta(r, a) for r in recs)
             debt_now = -bal_now
-            if abs(debt_now) < 0.005:
-                debt_now = 0.0
+            if abs(debt_now) < EPS:
+                debt_now = ZERO
             if not sd:
                 cards.append(dict(name=a, sd=None, due_day=due_day,
                                   due_day_mode=meta.get("due_day_mode", "fixed"),
                                   stmt=None,
-                                  due=None, est=False, billed=0.0, repaid=0.0,
-                                  remain=max(debt_now, 0.0), spent=0.0,
-                                  debt=debt_now, refund=0.0, status="未设账单日",
+                                  due=None, est=False, billed=ZERO, repaid=ZERO,
+                                  remain=max(debt_now, ZERO), spent=ZERO,
+                                  debt=debt_now, refund=ZERO, status="未设账单日",
                                   cls="none", days=None))
                 continue
             y, m = today.year, today.month
@@ -4509,28 +4813,28 @@ class Handler(BaseHTTPRequestHandler):
                     y, m = y - 1, 12
             stmt = date(y, m, min(sd, _cal.monthrange(y, m)[1]))
             bal_stmt = sum(acct_delta(r, a) for r in recs if r["ts"][:10] <= stmt.isoformat())
-            billed = max(-bal_stmt, 0.0)
-            if billed < 0.005:
-                billed = 0.0
-            repaid_raw = 0.0
-            delta_after = 0.0
-            refund = 0.0
+            billed = max(-bal_stmt, ZERO)
+            if billed < EPS:
+                billed = ZERO
+            repaid_raw = ZERO
+            delta_after = ZERO
+            refund = ZERO
             for r in recs:
                 if r["ts"][:10] <= stmt.isoformat():
                     continue
                 d = acct_delta(r, a)
                 delta_after += d
-                if r.get("account2") == a and r["type"] in ("转账", "还款", "收款"):
-                    repaid_raw += float(r["amount"])
+                if r.get("account2") == a and r["type"] == "转账":
+                    repaid_raw += dec(r["amount"])
                 if r["type"] == "支出" and r.get("account") == a and is_refund(r):
-                    refund += float(r["amount"])
+                    refund += dec(r["amount"])
             repaid = min(repaid_raw, billed)
             remain = billed - repaid
-            if remain < 0.005:
-                remain = 0.0
+            if remain < EPS:
+                remain = ZERO
             spent = -(delta_after - repaid_raw)  # 净新增：消费/转出 - 退款/收入
-            if abs(spent) < 0.005:
-                spent = 0.0
+            if abs(spent) < EPS:
+                spent = ZERO
             if due_day:
                 mode = meta.get("due_day_mode") or "fixed"
                 if mode == "offset":
@@ -4550,7 +4854,7 @@ class Handler(BaseHTTPRequestHandler):
                 est = True
             days = (due - today).days
             if billed <= 0:
-                status, cls = ("未出账", "none") if debt_now > 0.005 else ("本期无欠款", "none")
+                status, cls = ("未出账", "none") if debt_now > EPS else ("本期无欠款", "none")
             elif remain <= 0:
                 status, cls = "已还清", "paid"
             elif repaid > 0:
@@ -4591,7 +4895,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 cyc = []
             n = len(cyc)
-            spent_amt = sum(float(r["amount"]) for r in cyc)
+            spent_amt = sum(dec(r["amount"]) for r in cyc)
             need = rule.get("need")
             fee_amt = acct_meta(c["name"]).get("annual_fee")
             when = f"{eff} 到期" if eff else "到期月未设"
@@ -4630,7 +4934,7 @@ class Handler(BaseHTTPRequestHandler):
             if mode == "count" and need:
                 c["fee_bucket"], c["fee_remain_n"] = (4, 0) if n >= need else (0, int(need) - n)
             elif mode == "amount" and need:
-                _fee_gap_amt = float(need) - spent_amt
+                _fee_gap_amt = dec(need) - spent_amt
                 c["fee_bucket"], c["fee_remain_n"] = (4, 0) if spent_amt >= need else (0, _fee_gap_amt)
             elif mode == "points":
                 c["fee_bucket"], c["fee_remain_n"] = (1, 0)
@@ -4647,7 +4951,7 @@ class Handler(BaseHTTPRequestHandler):
         def sort_key(c):
             if c["remain"] > 0:
                 grp = 0
-            elif c["status"] == "未出账" or c["debt"] > 0.005:
+            elif c["status"] == "未出账" or c["debt"] > EPS:
                 grp = 1
             else:
                 grp = 2
@@ -4655,7 +4959,7 @@ class Handler(BaseHTTPRequestHandler):
         def grp_of(c):
             if c["remain"] > 0:
                 return 0
-            if c["status"] == "未出账" or c["debt"] > 0.005:
+            if c["status"] == "未出账" or c["debt"] > EPS:
                 return 1
             return 2
         cards.sort(key=sort_key)
@@ -4795,32 +5099,32 @@ function toggleCardSort(){
         # 借入 account 是债权人（backfill-db 的专用现金3 相反）；利息已拆独立支出行，不再扣 interest 字段。
         bal = {}
         for r in recs:
-            amt = float(r["amount"])
+            amt = dec(r["amount"])
             a = r.get("account") or ""
             a2 = r.get("account2") or ""
-            t = r["type"]
+            t = effective_type(r)
             if t == "支出":
                 if a:
-                    bal[a] = bal.get(a, 0.0) + (amt if is_refund(r) else -amt)
+                    bal[a] = bal.get(a, ZERO) + (amt if is_refund(r) else -amt)
             elif t == "收入":
                 if a:
-                    bal[a] = bal.get(a, 0.0) + amt
+                    bal[a] = bal.get(a, ZERO) + amt
             elif t in ("转账", "借出", "收款", "还款"):
                 if a:
-                    bal[a] = bal.get(a, 0.0) - amt
+                    bal[a] = bal.get(a, ZERO) - amt
                 if a2:
-                    bal[a2] = bal.get(a2, 0.0) + amt
+                    bal[a2] = bal.get(a2, ZERO) + amt
             elif t == "借入":
                 if r.get("source") == "backfill-db" and a == "专用现金3":
-                    bal[a] = bal.get(a, 0.0) + amt
+                    bal[a] = bal.get(a, ZERO) + amt
                     if a2:
-                        bal[a2] = bal.get(a2, 0.0) - amt
+                        bal[a2] = bal.get(a2, ZERO) - amt
                 else:
                     if a2:
-                        bal[a2] = bal.get(a2, 0.0) + amt
+                        bal[a2] = bal.get(a2, ZERO) + amt
                     if a:
-                        bal[a] = bal.get(a, 0.0) - amt
-        pend_total = sum(float(r["amount"]) for r in recs
+                        bal[a] = bal.get(a, ZERO) - amt
+        pend_total = sum(dec(r["amount"]) for r in recs
                          if r["type"] == "支出" and reimburse_status(r) == 1)
         # 每个账户：笔数、支出、收入（全部账本、全部时间；account2 只计笔数）
         stats = {}
@@ -4829,13 +5133,13 @@ function toggleCardSort(){
                 a = r.get(k) or ""
                 if not a:
                     continue
-                s = stats.setdefault(a, [0, 0.0, 0.0])
+                s = stats.setdefault(a, [0, ZERO, ZERO])
                 s[0] += 1
                 if k == "account":
                     if r["type"] == "支出":
                         s[1] += exp_amount(r)
                     elif r["type"] == "收入":
-                        s[2] += float(r["amount"])
+                        s[2] += dec(r["amount"])
         # 本月（账单周期）流入/流出：口径同账户详情——有账单日按账单月
         # （日期>账单日归下月），无账单日按自然月；acct_delta 正=流入、负=流出。
         # 这样余额为 0 也能看出是本月没交易，还是交易后还清变 0。
@@ -4862,7 +5166,7 @@ function toggleCardSort(){
                 if _pkey(sd, y, m, d) != _cur[a]:
                     continue
                 dlt = acct_delta(r, a)
-                f = flow.setdefault(a, [0.0, 0.0])
+                f = flow.setdefault(a, [ZERO, ZERO])
                 if dlt > 0:
                     f[0] += dlt
                 elif dlt < 0:
@@ -4883,7 +5187,7 @@ function toggleCardSort(){
             toggle = ""
 
         def acct_row(a):
-            n, e, i = stats.get(a, [0, 0.0, 0.0])
+            n, e, i = stats.get(a, [0, ZERO, ZERO])
             hidden = a in hid
             cls = "acct-row hidden-acct" if hidden else "acct-row"
             tag = ' <span class="pill-grey">已隐藏</span>' if hidden else ""
@@ -4894,11 +5198,11 @@ function toggleCardSort(){
             if _m["due_day"]:
                 sub += " · 还款日 " + _due_day_label(_m)
             grey = ' style="color:#999"' if a in ignore else ""
-            _b = bal.get(a, 0.0)
+            _b = bal.get(a, ZERO)
             # 负余额用红色
             _neg = ' style="color:#dc2626"' if _b < 0 else grey
             amt = f'<div class="amt"><div class="v"{_neg}>{money(_b)}</div></div>'
-            fin, fout = flow.get(a, [0.0, 0.0])
+            fin, fout = flow.get(a, [ZERO, ZERO])
             _lbl = "本账单月" if _m["statement_day"] else "本月"
             sub2 = f"{_lbl}流入 {money(fin)} · 流出 {money(fout)}"
             return (f'<a class="{cls}" href="/account?name={quote(a)}">'
@@ -4912,7 +5216,7 @@ function toggleCardSort(){
             members = [a for a in grouped[g] if show_hidden or a not in hid]
             if not members:
                 return ""
-            tot_b = sum(bal.get(a, 0.0) for a in members if a not in ignore)
+            tot_b = sum(bal.get(a, ZERO) for a in members if a not in ignore)
             if g == "应收应付":
                 tot_b += pend_total
             tot = money(tot_b)
@@ -4921,9 +5225,9 @@ function toggleCardSort(){
                     f'<span class="tot">{tot}</span><span class="chev">⌄</span></summary>'
                     + "".join(acct_row(a) for a in members) + "</details>")
 
-        counted = [bal.get(a, 0.0) for a in names if a not in ignore]
-        total_assets = sum(b for b in counted if b > 0) + pend_total
-        total_liab = -sum(b for b in counted if b < 0)
+        counted = [bal.get(a, ZERO) for a in names if a not in ignore]
+        total_assets = sum((b for b in counted if b > 0), ZERO) + pend_total
+        total_liab = -sum((b for b in counted if b < 0), ZERO)
         net = total_assets - total_liab
         hero = (f'<div class="hero"><div class="k">净资产</div>'
                 f'<div class="big">{money(net)}</div>'
@@ -4944,19 +5248,19 @@ function toggleCardSort(){
         mine.sort(key=lambda r: r["ts"])
 
         def delta(r):
-            amt = float(r["amount"])
-            a, a2, t = r.get("account") or "", r.get("account2") or "", r["type"]
+            amt = dec(r["amount"])
+            a, a2, t = r.get("account") or "", r.get("account2") or "", effective_type(r)
             if t == "支出":
-                return (amt if is_refund(r) else -amt) if a == name else 0.0
+                return (amt if is_refund(r) else -amt) if a == name else ZERO
             if t == "收入":
-                return amt if a == name else 0.0
+                return amt if a == name else ZERO
             if t in ("转账", "借出", "收款", "还款"):
-                return (-amt if a == name else 0.0) + (amt if a2 == name else 0.0)
+                return (-amt if a == name else ZERO) + (amt if a2 == name else ZERO)
             if t == "借入":
                 if r.get("source") == "backfill-db" and a == "专用现金3":
-                    return (amt if a == name else 0.0) + (-amt if a2 == name else 0.0)
-                return (amt if a2 == name else 0.0) + (-amt if a == name else 0.0)
-            return 0.0
+                    return (amt if a == name else ZERO) + (-amt if a2 == name else ZERO)
+                return (amt if a2 == name else ZERO) + (-amt if a == name else ZERO)
+            return ZERO
 
         _meta = acct_meta(name)
         sd = _meta["statement_day"]
@@ -4969,12 +5273,12 @@ function toggleCardSort(){
             return f"{y:04d}-{m:02d}"
 
         months = {}
-        bal = 0.0
+        bal = ZERO
         for r in mine:
             dlt = delta(r)
             bal += dlt
             k = period_key(r)
-            mo = months.setdefault(k, [0.0, 0.0, bal, []])
+            mo = months.setdefault(k, [ZERO, ZERO, bal, []])
             if dlt > 0:
                 mo[0] += dlt
             else:
@@ -5058,9 +5362,9 @@ function toggleCardSort(){
         merchs = sorted(merch_cnt, key=lambda m: merch_last.get(m, ""), reverse=True)
         trash_n = len(trash_entries()) + len(load_deleted_records())
         pend = [r for r in recs if r["type"] == "支出" and reimburse_status(r) == 1]
-        pend_amt = sum(float(r["amount"]) for r in pend)
+        pend_amt = sum(dec(r["amount"]) for r in pend)
         refunds = [r for r in recs if is_refund(r)]
-        refund_amt = sum(float(r["amount"]) for r in refunds)
+        refund_amt = sum(dec(r["amount"]) for r in refunds)
         cats_cfg = CONFIG.get("categories", {})
         _msg = get("msg", "")
         _err = get("err", "")
@@ -5115,7 +5419,7 @@ function toggleCardSort(){
                     f'「{esc(e["name"])}」下有 <b>{n} 笔</b>历史记录，改名/迁移/删除都会同时改掉这些记录'
                     f'（操作前自动备份）。</div>')
             rename_form = ""
-            if not (kind == "category" and e["cat_kind"] == "loan"):
+            if not (kind == "category" and e.get("parent") == "借贷"):
                 rename_form = (
                     f'<form method="post" action="/settings/{sec}" '
                     f'onsubmit="return confirm(\'改名将同时修改 {n} 笔历史记录，确定吗？\')">'
@@ -5125,7 +5429,7 @@ function toggleCardSort(){
                     f'<div class="inline-form"><input name="new_name" value="{esc(e["name"])}" '
                     f'autocomplete="off"><button type="submit">改名</button></div></form>')
             else:
-                rename_form = '<p class="hint">借贷类别对应记账类型，不能改名；可迁移数据后删除。</p>'
+                rename_form = '<p class="hint">借入/借出/还款/收款是转账的固定细分，不能改名；可迁移数据后删除。</p>'
             if n:
                 _empty_opt = ('<option value="__empty__">留空（历史记录该字段清空）</option>'
                               if kind in ("merchant", "member", "tag") else "")
@@ -5146,6 +5450,7 @@ function toggleCardSort(){
                 f'<form method="post" action="/settings/{sec}" style="margin-top:14px" '
                 f'onsubmit="return confirm(\'{del_confirm}\')">'
                 f'<input type="hidden" name="action" value="delete_entity">'
+f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 f'<input type="hidden" name="kind" value="{kind}">'
                 f'<input type="hidden" name="src" value="{enc}">'
                 f'{del_inner}<button type="submit" class="danger" '
@@ -5407,6 +5712,7 @@ markAmt();
                         f'数据目录会移到备份区，不会真删。\')">'
                         f'<input type="hidden" name="action" value="delete_space">'
                         f'<input type="hidden" name="space_id" value="{esc(_sp["id"])}">'
+f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                         f'<button type="submit" class="danger" style="width:100%">'
                         f'删除这个记账空间</button></form>')
                 _parts.append('</div>')
@@ -5422,6 +5728,7 @@ markAmt();
                     '<div class="grp-title">合并记账空间</div>'
                     '<form method="post" action="/settings/spaces"><div class="add-card">'
                     '<input type="hidden" name="action" value="merge_space">'
+f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                     f'<label>来源空间</label><select name="source_id">{_opts}</select>'
                     f'<label style="margin-top:8px">合并进目标空间</label>'
                     f'<select name="target_id">{_opts}</select>'
@@ -5524,7 +5831,7 @@ markAmt();
             _big_opts = "".join(f'<option value="{esc(b)}">{esc(b)}</option>'
                                 for b in (cats_cfg.get("expense") or {}))
             _cat_rows = ""
-            for _ck in ("expense1", "expense2", "income", "transfer", "loan"):
+            for _ck in ("expense1", "expense2", "income", "transfer"):
                 _items = [x for x in _cat_ents if x["cat_kind"] == _ck]
                 if not _items:
                     continue
@@ -5532,7 +5839,8 @@ markAmt();
                               '<div class="list-card">')
                 for x in _items:
                     _disp = (f'{esc(x["parent"])}/{esc(x["name"])}'
-                             if _ck == "expense2" else esc(x["name"]))
+                             if _ck == "expense2" or x.get("parent") == "借贷"
+                             else esc(x["name"]))
                     _cat_rows += list_row(
                         _disp + _src_badge(_cat_is_builtin(
                             "expense" if _ck.startswith("expense") else _ck,
@@ -5562,9 +5870,8 @@ markAmt();
                 + cat_card("收入类别", "income_cats", 6,
                            "\n".join(cats_cfg.get("income", [])), "每行一个") \
                 + cat_card("转账类别", "transfer_cats", 4,
-                           "\n".join(cats_cfg.get("transfer", [])), "每行一个") \
-                + cat_card("借贷类别", "loan_cats", 4,
-                           "\n".join(cats_cfg.get("loan", [])), "每行一个") \
+                           "\n".join(cats_cfg.get("transfer", [])),
+                           "每行一个；借入/借出/还款/收款是固定细分，细分小类（如人情）也写这里") \
                 + '<div class="savebar"><button type="submit">保存类别</button></div></form>' \
                 + '<div class="grp-title danger-zone">恢复与清理</div>' \
                   + '<form method="post" action="/settings/cats"><div class="list-card">' \
@@ -5725,6 +6032,7 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
                     '不会合并进主文件，也不是真删。</p>'
                     '<form method="post" action="/settings/sync">'
                     '<input type="hidden" name="action" value="conflict_batch">'
+f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                     '<input type="hidden" name="op" value="delete">'
                     '<input type="hidden" name="confirm" value="1">'
                     + "".join(f'<input type="hidden" name="names" value="{esc(x)}">'
@@ -5762,6 +6070,7 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
                 + f'<div class="grp-title">冲突副本文件（{len(_pend_recs)}，可单选/多选/全选）</div>'
                 + (('<form id="conflict-batch" method="post" action="/settings/sync">'
                     '<input type="hidden" name="action" value="conflict_batch">'
+f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                     '<div class="add-card"><label><input type="checkbox" '
                     'onchange="document.querySelectorAll(\'.cf-check\').forEach(c=>c.checked=this.checked)"> 全选</label> '
                     '<button type="submit" name="op" value="merge">合并所选</button> '
@@ -5825,6 +6134,8 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
                                         if _cfg.get("enabled") else "未参与（只留本机）")) \
                 + list_row("上次同步", esc(_cfg.get("last_sync") or "从未同步"),
                            f'<span class="val">{esc(_cfg.get("last_result") or "")}</span>') \
+                + (list_row("后台同步异常", esc(_cfg.get("last_sync_error") or "")) \
+                   if _cfg.get("last_sync_error") else "") \
                 + '</div>' \
                 + '<div class="grp-title">方式一：自己同步文件夹</div><div class="add-card">' \
                 + '<p class="hint">把下面这个目录加进你的同步工具（Syncthing、OneDrive/Dropbox/坚果云客户端等），'
@@ -5954,6 +6265,7 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
                         f'<form method="post" action="/settings/migrate" '
                         f'onsubmit="return confirm(\'将把 {_n} 笔历史记录迁移到目标，确定吗？\')">'
                         f'<input type="hidden" name="action" value="migrate_entity">'
+f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                         f'<input type="hidden" name="kind" value="{_kind}">'
                         f'<input type="hidden" name="src" value="{esc(encode_entity(_kind, _src["name"], _src["cat_kind"], _src["parent"]))}">'
                         f'<input type="hidden" name="target" value="{esc(encode_entity(_kind, _dst["name"], _dst["cat_kind"], _dst["parent"]))}">'
@@ -5985,6 +6297,7 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
                     f'<form method="post" action="/settings/trash" style="display:inline" '
                     f'onsubmit="return confirm(\'彻底删除这条？恢复不了。\')">'
                     f'<input type="hidden" name="action" value="trash_purge">'
+f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                     f'<input type="hidden" name="trash_id" value="{esc(x["id"])}">'
                     f'<button type="submit" class="danger">彻底删除</button></form>'
                     '</span></div>')
@@ -5992,7 +6305,7 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
             for r in _del_recs[:100]:
                 _rec_rows += (
                     '<div class="app-row trash-row"><span class="mid">'
-                    f'<span class="nm">{esc(r["type"])} {esc(cat_label(r))} ¥{money(float(r["amount"]))}</span>'
+                    f'<span class="nm">{esc(effective_type(r))} {esc(cat_label(r))} ¥{money(dec(r["amount"]))}</span>'
                     f'<span class="sub" style="display:block">{esc(r["ts"][:16])} · {esc(r["ledger"])}'
                     f'{" · " + esc(r["note"]) if r.get("note") else ""}</span></span>'
                     '<span class="ops">'
@@ -6003,6 +6316,7 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
                     f'<form method="post" action="/settings/trash" style="display:inline" '
                     f'onsubmit="return confirm(\'彻底删除这笔记录？恢复不了（操作前自动备份）。\')">'
                     f'<input type="hidden" name="action" value="record_purge">'
+f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                     f'<input type="hidden" name="record_id" value="{esc(r["uuid"])}">'
                     f'<button type="submit" class="danger">彻底删除</button></form>'
                     '</span></div>')
@@ -6046,16 +6360,40 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
         r = r or {}
         cats1 = sorted({x["cat1"] for x in recs if x.get("cat1")})
         cats2 = sorted({x["cat2"] for x in recs if x.get("cat2")})
-        # 大类 -> 小类映射：选了大类后，小类下拉只显示该大类下的
-        cat_map = {}
+        # 统一类别数据源：默认表 ∪ 配置表 ∪ 记录中出现过的类别（四类同一套逻辑）
+        # 支出=大类->小类两级；收入/转账/借贷=平铺小类。避免"胶囊看得到、弹窗选不到"
+        _cfg_cats = CONFIG.get("categories", {}) or {}
+        def _rec_cats(types):
+            """某类型记录在大类/小类字段上出现过的类别集合。"""
+            c1s, c2s = set(), set()
+            for x in recs:
+                if effective_type(x) in types:
+                    if x.get("cat1"): c1s.add(x["cat1"])
+                    if x.get("cat2"): c2s.add(x["cat2"])
+            return c1s, c2s
+        # 支出：默认 ∪ 配置 ∪ 记录，按 大类->小类 组织
+        cat_map = {k: set(v or []) for k, v in (DEFAULT_CATEGORIES.get("expense") or {}).items()}
+        for k, v in (_cfg_cats.get("expense") or {}).items():
+            cat_map.setdefault(k, set()).update(v or [])
+        for c in _rec_cats(("支出",))[0]:
+            cat_map.setdefault(c, set())
         for x in recs:
-            c1, c2 = x.get("cat1") or "", x.get("cat2") or ""
-            if c1 and c2:
-                cat_map.setdefault(c1, set()).add(c2)
+            if x.get("type") == "支出" and x.get("cat1") and x.get("cat2"):
+                cat_map.setdefault(x["cat1"], set()).add(x["cat2"])
         cat_map = {k: sorted(v) for k, v in cat_map.items()}
-        _exp_cfg = CONFIG.get("categories", {}).get("expense")
-        if _exp_cfg:
-            cat_map = {k: list(v) for k, v in _exp_cfg.items()}
+        # 收入/转账/借贷：默认 ∪ 配置 ∪ 记录中该类型出现过的 cat2（有序去重，默认表在前）
+        def _flat_cats(kind, types):
+            _base = DEFAULT_CATEGORIES.get(kind) or []
+            _seen, _out = set(), []
+            for v in (list(_base if isinstance(_base, list) else [])
+                      + list(_cfg_cats.get(kind) or []) + sorted(_rec_cats(types)[1])):
+                if v and v not in _seen:
+                    _seen.add(v)
+                    _out.append(v)
+            return _out
+        inc_cats = _flat_cats("income", ("收入",))
+        tran_cats = [c for c in _flat_cats("transfer", ("转账",)) if c not in LOAN_TYPES]
+        loan_cats = list(LOAN_TYPES)  # 借贷是转账 cat1 细分，cat2 放人情/入伙等小类
         # 商家：按使用次数排（可搜索下拉的数据 + 常用商家 chips），只取已有商家记录
         merch_count = {}
         for x in recs:
@@ -6087,10 +6425,10 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
         if DEFAULT_MEMBER and DEFAULT_MEMBER not in members:
             members = [DEFAULT_MEMBER] + members
         # 按交易类型分别统计最近使用；借贷/转账的账户按 account / account2 两个位置分开取
-        member_recent = {t: [] for t in TYPES}
-        acct_recent = {t: {"account": [], "account2": []} for t in TYPES}
+        member_recent = {t: [] for t in SEMANTIC_TYPES}
+        acct_recent = {t: {"account": [], "account2": []} for t in SEMANTIC_TYPES}
         for _x in sorted(recs, key=lambda z: z.get("ts", ""), reverse=True):
-            _t = _x.get("type", "")
+            _t = effective_type(_x)
             _m = _x.get("member") or ""
             if _t in member_recent and _m and _m not in member_recent[_t]:
                 member_recent[_t].append(_m)
@@ -6100,7 +6438,7 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
                     if _a and _a not in acct_recent[_t][_pos]:
                         acct_recent[_t][_pos].append(_a)
         # 该类型没用过的按全集顺序补齐，保证「全部」里能选到所有项
-        for _t in TYPES:
+        for _t in SEMANTIC_TYPES:
             for _m in members:
                 if _m not in member_recent[_t]:
                     member_recent[_t].append(_m)
@@ -6114,7 +6452,7 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
                             for a in items[:7])
                     + f'<button type="button" class="chip cat-cell" id="{all_id}">全部</button>')
         acct_chips_by_type = {}
-        for _t in TYPES:
+        for _t in SEMANTIC_TYPES:
             acct_chips_by_type[_t] = {}
             for _pos in ("account", "account2"):
                 _ys = [a for a in acct_recent[_t][_pos] if acct_group(a) == "应收应付"]
@@ -6127,17 +6465,17 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
             _t: ("".join(f'<button type="button" class="chip cat-cell" data-v="{esc(m)}">{esc(m)}</button>'
                          for m in member_recent[_t][:7])
                  + '<button type="button" class="chip cat-cell" id="memberAllBtn">全部</button>')
-            for _t in TYPES
+            for _t in SEMANTIC_TYPES
         }
         # 成员「全部」Sheet：列表按当前类型的最近使用排序，搜索过滤
         member_all_by_type = {
             _t: "".join(f'<button type="button" class="chip cat-cell" data-v="{esc(m)}">{esc(m)}</button>'
                         for m in member_recent[_t])
-            for _t in TYPES
+            for _t in SEMANTIC_TYPES
         }
         _defaults = {}
-        for _t in TYPES:
-            _recs = [x for x in recs if x["type"] == _t]
+        for _t in SEMANTIC_TYPES:
+            _recs = [x for x in recs if effective_type(x) == _t]
             _l = max(_recs, key=lambda x: x["ts"], default=None)
             if _l: _defaults[_t] = [_l.get("cat1",""), _l.get("cat2",""), _l.get("account",""), _l.get("account2","") or ""]
             # 最后一笔没填类别时，类别默认回退到最近一笔有类别的记录
@@ -6146,7 +6484,7 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
                 if _lc:
                     _defaults[_t][0] = _lc.get("cat1", "")
                     _defaults[_t][1] = _lc.get("cat2", "")
-        cat_js = ('<script>var CATDEFAULTS=' + json.dumps(_defaults, ensure_ascii=False) + ';var YSACCTS=' + json.dumps(sorted(a for a, g in CONFIG.get('account_groups', {}).items() if g == '应收应付'), ensure_ascii=False) + ';var INCCATS=' + json.dumps(CONFIG.get('categories',{}).get('income',[]), ensure_ascii=False) + ';var TRANCATS=' + json.dumps(CONFIG.get('categories',{}).get('transfer',['账户互转']), ensure_ascii=False) + ';var LOANCATS=' + json.dumps(CONFIG.get('categories',{}).get('loan',['借入','借出','还款','收款']), ensure_ascii=False) + ';var CATMAP=' + json.dumps(cat_map, ensure_ascii=False) +
+        cat_js = ('<script>var CATDEFAULTS=' + json.dumps(_defaults, ensure_ascii=False) + ';var YSACCTS=' + json.dumps(sorted(a for a, g in CONFIG.get('account_groups', {}).items() if g == '应收应付'), ensure_ascii=False) + ';var INCCATS=' + json.dumps(inc_cats, ensure_ascii=False) + ';var TRANCATS=' + json.dumps(tran_cats, ensure_ascii=False) + ';var LOANCATS=' + json.dumps(loan_cats, ensure_ascii=False) + ';var CATMAP=' + json.dumps(cat_map, ensure_ascii=False) +
                   ';var ALLCATS2=' + json.dumps(cats2, ensure_ascii=False) +
                   ';var MERCHANTS=' + json.dumps(merchants, ensure_ascii=False) +
                   ';var ACCTS=' + json.dumps(accts, ensure_ascii=False) +
@@ -6240,7 +6578,7 @@ var asc=document.getElementById("acctSheetClose");if(asc)asc.addEventListener("c
 var asheet=document.getElementById("acctSheet");if(asheet)asheet.addEventListener("click",function(e){if(e.target===asheet)asheet.style.display="none";});
 document.querySelectorAll("input,textarea,select").forEach(function(el){el.addEventListener("focus",function(){setTimeout(function(){var _r=el.getBoundingClientRect();if(_r.top<0||_r.bottom>window.innerHeight)el.scrollIntoView({block:"center",behavior:"smooth"});},300);});});
         // 提交防丢：新增支出/收入若类别为空（误触保存条或没点中胶囊），自动回填该类型默认类别，避免静默丢类别
-(function(){function _guard(_f){if(!_f)return;_f.addEventListener("submit",function(){var _t=document.getElementById("typeSel").value;var _c2=document.getElementById("cat2");if(!_c2.value){var _d=CATDEFAULTS[_t]||[];if(["借入","借出","还款","收款"].indexOf(_t)!==-1){document.getElementById("cat1").value="";_c2.value=_c2.value||_t;}else if(_t==="转账"){if(_d[1]&&(TRANCATS||[]).indexOf(_d[1])!==-1){document.getElementById("cat1").value=_d[0]||"";_c2.value=_d[1];}else{document.getElementById("cat1").value="";_c2.value=(TRANCATS&&TRANCATS[0])||"转账";}}else if(_d[1]){document.getElementById("cat1").value=_d[0]||"";_c2.value=_d[1];}}});}_guard(document.getElementById("addForm"));_guard(document.getElementById("editForm"));})();
+(function(){function _guard(_f){if(!_f)return;_f.addEventListener("submit",function(){var _t=document.getElementById("typeSel").value;var _c2=document.getElementById("cat2");if(!_c2.value){var _d=CATDEFAULTS[_t]||[];if(["借入","借出","还款","收款"].indexOf(_t)!==-1){document.getElementById("cat1").value=_t;if(_c2.value===_t)_c2.value="";}else if(_t==="转账"){if(_d[1]&&(TRANCATS||[]).indexOf(_d[1])!==-1){document.getElementById("cat1").value=_d[0]||"";_c2.value=_d[1];}else{document.getElementById("cat1").value="";_c2.value=(TRANCATS&&TRANCATS[0])||"转账";}}else if(_d[1]){document.getElementById("cat1").value=_d[0]||"";_c2.value=_d[1];}}});}_guard(document.getElementById("addForm"));_guard(document.getElementById("editForm"));})();
         // 清空默认：把预填的类别、账户、成员、商家、标签、备注、利息都清空（金额也清空）
 var _cd=document.getElementById("clearDefaultsBtn");if(_cd)_cd.addEventListener("click",function(){document.getElementById("amount").value="";document.getElementById("cat1").value="";document.getElementById("cat2").value="";document.getElementById("account").value="";document.getElementById("account2").value="";var _ms=document.querySelector("select[name=member]");if(_ms)_ms.value="";var _mc=document.getElementById("memberChips");if(_mc)_mc.querySelectorAll(".chip").forEach(function(b){b.classList.remove("on");});syncFieldBtn("成员","");var _mer=document.getElementById("merchant");if(_mer){_mer.value="";syncFieldBtn("商家","");}var _tag=document.getElementById("tags");if(_tag){_tag.value="";syncFieldBtn("标签","");}var _note=document.querySelector("input[name=note]");if(_note){_note.value="";}syncFieldBtn("备注","");var _int=document.getElementById("interestIncluded");if(_int)_int.value="0";var _imb=document.getElementById("interestModeBtn");if(_imb)_imb.textContent="金额不含利息";var _iw=document.getElementById("interestWrap");if(_iw){var _inp=_iw.querySelector("input[name=interest]");if(_inp)_inp.style.display="none";}var _pb=document.getElementById("catPickBtn");if(_pb)_pb.textContent="选择类别";markChips(document.getElementById("cats1chips"),"");markChips(document.getElementById("cats2chips"),"");var _ab=document.getElementById("acctChips");if(_ab)markChips(_ab,"");});
 var imb=document.getElementById("interestModeBtn");var _intShown=false;if(imb)imb.addEventListener("click",function(){var w=document.getElementById("interestWrap");var inp=w.querySelector("input[name=interest]");if(!_intShown){_intShown=true;inp.style.display="";imb.textContent="金额不含利息";return;}var h=document.getElementById("interestIncluded");h.value=(h.value==="1")?"0":"1";imb.textContent=(h.value==="1")?"金额含利息":"金额不含利息";});
@@ -6253,17 +6591,17 @@ sheet.innerHTML="<div style='position:absolute;left:0;right:0;bottom:0;max-heigh
 document.body.appendChild(sheet);
 function renderTree(q){var t=document.getElementById("typeSel").value;var box=document.getElementById("catTree");var html="";
 var curC1=document.getElementById("cat1").value;
-function chipHTML(k,c){return "<button type='button' class='chip cat-sheet-chip' data-c1='"+escHtml(k||"")+"' data-c2='"+escHtml(c)+"'>"+escHtml(c)+"</button>";}
+function chipHTML(k,c){return "<button type='button' class='chip cat-sheet-chip' data-c1='"+escHtml(k||"")+"' data-c2='"+escHtml(c)+"'>"+escHtml(c||k)+"</button>";}
 if(t==="支出"){var grpKeys=Object.keys(CATMAP).filter(function(k){if(!q)return true;return (CATMAP[k]||[]).some(function(c){return c.indexOf(q)!==-1;})||k.indexOf(q)!==-1;});
 var openKey=q?null:curC1;
 html+="<div class='cat-grp-row'>"+grpKeys.map(function(k){var items=CATMAP[k]||[];if(q)items=items.filter(function(c){return c.indexOf(q)!==-1||k.indexOf(q)!==-1;});var open=(k===openKey)||!!q;return "<span class='cat-grp-block'><button type='button' class='cat-grp-tab"+(open?" on":"")+"' data-grp='"+escHtml(k)+"'>"+escHtml(k)+"</button><span class='chips cat-grp-body' data-panel='"+escHtml(k)+"'"+(open?"":" style='display:none'")+">"+items.map(function(c){return chipHTML(k,c);}).join("")+"</span></span>";}).join("")+"</div>";}
 else if(t==="收入"){INCCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
 else if(t==="转账"){TRANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
-else{LOANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
+else{LOANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML(c,"");});TRANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML(t,c);});}
 box.innerHTML=html;
 box.querySelectorAll(".cat-grp-tab").forEach(function(el){el.addEventListener("click",function(){var key=el.getAttribute("data-grp");var panel=box.querySelector("[data-panel='"+key+"']");if(document.getElementById("catSearch").value.trim())return;var show=panel.style.display==="none";box.querySelectorAll(".cat-grp-tab.on").forEach(function(o){if(o!==el){o.classList.remove("on");var p2=box.querySelector("[data-panel='"+o.getAttribute("data-grp")+"']");if(p2)p2.style.display="none";}});panel.style.display=show?"":"none";el.classList.toggle("on",show);});});
-box.querySelectorAll("[data-c2]").forEach(function(el){el.addEventListener("click",function(){document.getElementById("cat1").value=el.getAttribute("data-c1");document.getElementById("cat2").value=el.getAttribute("data-c2");document.getElementById("catPickBtn").textContent=el.getAttribute("data-c2");
-if(["借入","借出","还款","收款"].indexOf(el.getAttribute("data-c2"))!==-1)setType(el.getAttribute("data-c2"));
+box.querySelectorAll("[data-c2]").forEach(function(el){el.addEventListener("click",function(){document.getElementById("cat1").value=el.getAttribute("data-c1");document.getElementById("cat2").value=el.getAttribute("data-c2");document.getElementById("catPickBtn").textContent=el.getAttribute("data-c2")||el.getAttribute("data-c1");
+if(["借入","借出","还款","收款"].indexOf(el.getAttribute("data-c1"))!==-1)setType(el.getAttribute("data-c1"));
 sheet.style.display="none";});});}
 document.getElementById("catPickBtn").addEventListener("click",function(){var fc=document.getElementById("fieldCat");if(fc.style.display!=="none"){sheet.style.display="block";renderTree("");}else{fc.style.display="";document.getElementById("fieldAcct").style.display="none";document.getElementById("fieldMore").style.display="none";}});
 var cab=document.getElementById("catAllBtn");if(cab)cab.addEventListener("click",function(){sheet.style.display="block";renderTree("");});
@@ -6280,9 +6618,9 @@ function setType(t){var prev=document.getElementById("typeSel").value;
 catByType[prev]=[document.getElementById("cat1").value,document.getElementById("cat2").value,document.getElementById("account").value,document.getElementById("account2").value];
 document.getElementById("typeSel").value=t;
 if(window.renderChipsForType)renderChipsForType();
-if(!catByType[t]&&CATDEFAULTS[t])catByType[t]=CATDEFAULTS[t].slice();if(["借入","借出","还款","收款"].indexOf(t)!==-1&&catByType[t])catByType[t][1]=t;
-if(catByType[t]){if(catByType[t][2]){document.getElementById("account").value=catByType[t][2];syncFieldBtn("账户",catByType[t][2]);}if(catByType[t][3]){document.getElementById("account2").value=catByType[t][3];syncFieldBtn("账户2",catByType[t][3]);}document.getElementById("cat1").value=catByType[t][0];document.getElementById("cat2").value=catByType[t][1];var pb=document.getElementById("catPickBtn");if(pb)pb.textContent=catByType[t][1]||"选择类别";}
-if(window._cat2Items!==undefined){var _cl=(t==="收入")?INCCATS:((t==="转账")?TRANCATS:((["借入","借出","还款","收款"].indexOf(t)!==-1)?[t]:ALLCATS2));window._cat2Items=_cl.map(function(k){return [k,0];});}
+if(!catByType[t]&&CATDEFAULTS[t])catByType[t]=CATDEFAULTS[t].slice();if(["借入","借出","还款","收款"].indexOf(t)!==-1&&catByType[t]){catByType[t][0]=t;if(catByType[t][1]===t)catByType[t][1]="";}
+if(catByType[t]){if(catByType[t][2]){document.getElementById("account").value=catByType[t][2];syncFieldBtn("账户",catByType[t][2]);}if(catByType[t][3]){document.getElementById("account2").value=catByType[t][3];syncFieldBtn("账户2",catByType[t][3]);}document.getElementById("cat1").value=catByType[t][0];document.getElementById("cat2").value=catByType[t][1];var pb=document.getElementById("catPickBtn");if(pb)pb.textContent=catByType[t][1]||catByType[t][0]||"选择类别";}
+if(window._cat2Items!==undefined){var _cl=(t==="收入")?INCCATS:((t==="转账")?TRANCATS:((["借入","借出","还款","收款"].indexOf(t)!==-1)?TRANCATS:ALLCATS2));window._cat2Items=_cl.map(function(k){return [k,0];});}
 var rb=document.querySelector(".field-tab[data-f=报销]");if(rb)rb.style.display=(t==="支出")?"":"none";var b2=document.querySelector(".field-tab[data-f=账户2]");if(b2)b2.style.display=(t==="收入"||t==="支出")?"none":"";var ar=document.querySelector(".field-tab[data-f=→]");if(ar){ar.style.display=(t==="收入"||t==="支出")?"none":"";ar.textContent="→";}["成员","商家"].forEach(function(f){var b=document.querySelector(".field-tab[data-f="+f+"]");if(b)b.style.display=(f==="成员"||t==="收入"||t==="支出")?"":"none";});
 var iw=document.getElementById("interestWrap");if(iw)iw.style.display=(["借入","借出","还款","收款"].indexOf(t)!==-1)?"flex":"none";
 
@@ -6324,9 +6662,9 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
         _cut = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
         def _quick(_t, _n):
             _recent = _Counter((x.get("cat1", ""), x.get("cat2", "")) for x in recs
-                               if x["type"] == _t and x.get("cat2") and x["ts"][:10] >= _cut)
+                               if effective_type(x) == _t and x.get("cat2") and x["ts"][:10] >= _cut)
             _all = _Counter((x.get("cat1", ""), x.get("cat2", "")) for x in recs
-                            if x["type"] == _t and x.get("cat2"))
+                            if effective_type(x) == _t and x.get("cat2"))
             _out = [k for k, _ in _recent.most_common(_n)]
             for k, _ in _all.most_common():
                 if len(_out) >= _n:
@@ -6338,8 +6676,8 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
         _top_inc = _quick("收入", 16)
         _on = lambda c1, c2: " on" if (c1, c2) == (r.get("cat1", ""), r.get("cat2", "")) else ""
         cat_grid_loan = '<div class="chips" id="catGridLoan" style="display:none">' + "".join(
-            f'<button type="button" class="chip cat-cell{_on("", c)}" data-c1="" data-c2="{esc(c)}">{esc(c)}</button>'
-            for c in ("借入","借出","还款","收款")) + '</div>'
+            f'<button type="button" class="chip cat-cell{_on(c, "")}" data-c1="{esc(c)}" data-c2="">{esc(c)}</button>'
+            for c in LOAN_TYPES) + '</div>'
         cat_grid_tran = '<div class="chips" id="catGridTran" style="display:none">' + "".join(
             f'<button type="button" class="chip cat-cell{_on("", c)}" data-c1="" data-c2="{esc(c)}">{esc(c)}</button>'
             for c in CONFIG.get("categories", {}).get("transfer", ["转账"])) + '</div>'
@@ -6389,8 +6727,9 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             + "</div></div>" for g in acct_groups if grouped[g]) + '</div><div class="sheet-foot"><a href="/settings/accounts">＋添加账户</a></div></div></div>')
         dl = lambda name, vals: ('<datalist id="%s">%s</datalist>' %
                                  (name, "".join(f"<option>{esc(v)}</option>" for v in vals)))
-        topts = "".join(f'<option{" selected" if t == r.get("type", "支出") else ""}>{t}</option>'
-                        for t in TYPES)
+        _sem = effective_type(r) if r.get("type") else "支出"
+        topts = "".join(f'<option{" selected" if t == _sem else ""}>{t}</option>'
+                        for t in SEMANTIC_TYPES)
         mopts = "".join(f'<option{" selected" if m == r.get("member", DEFAULT_MEMBER) else ""}>{esc(m)}</option>'
                         for m in members)
         ts = (r.get("ts", "") or "").replace(" ", "T")[:16]
@@ -6415,14 +6754,14 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 '<div class="card">'
                 '<div class="grid2">'
                 '<div class="full"><div class="type-tabs">' + "".join(
-                    f'<button type="button" class="type-tab{" on" if t == ("借贷" if r.get("type", "支出") in ("借入","借出","还款","收款") else r.get("type", "支出")) else ""}" data-t="{t}">{t}</button>'
+                    f'<button type="button" class="type-tab{" on" if t == ("借贷" if _sem in LOAN_TYPES else _sem) else ""}" data-t="{t}">{t}</button>'
                     for t in ("收入","支出","转账","借贷")) + '</div>'
                 '<div class="type-tabs" id="loanTabs" style="display:none">' + "".join(
-                    f'<button type="button" class="type-tab loan-tab{" on" if t == r.get("type", "") else ""}" data-t="{t}">{t}</button>'
+                    f'<button type="button" class="type-tab loan-tab{" on" if t == _sem else ""}" data-t="{t}">{t}</button>'
                     for t in ("借入","借出","还款","收款")) + '</div>'
                 '<select name="type" id="typeSel" style="display:none">' + topts + '</select></div>'
                 f'<div style="display:none"><label>日期时间</label><input type="datetime-local" id="tsInput" name="ts" value="{esc(ts)}" required></div>'
-                f'<div class="full amount-field" style="display:flex;align-items:center;gap:10px"><button type="button" id="catPickBtn" class="chip{" on" if r.get("cat2") else ""}" style="flex:0 0 auto">{esc(r.get("cat2") or "选择类别")}</button><div class="amount-wrap" style="flex:1"><span class="yen">¥</span>'
+                f'<div class="full amount-field" style="display:flex;align-items:center;gap:10px"><button type="button" id="catPickBtn" class="chip{" on" if (r.get("cat2") or _sem in LOAN_TYPES) else ""}" style="flex:0 0 auto">{esc(r.get("cat2") or (_sem if _sem in LOAN_TYPES else "选择类别"))}</button><div class="amount-wrap" style="flex:1"><span class="yen">¥</span>'
                 f'<input type="number" step="0.01" inputmode="decimal" name="amount" value="{esc(r.get("amount", ""))}" placeholder="0.00" required></div></div>'
                 '<div class="full" id="interestWrap" style="display:none;align-items:center;gap:10px"><button type="button" id="interestModeBtn" class="chip" style="flex:0 0 auto;color:var(--ink)">利息</button>'
                 f'<input type="number" step="0.01" inputmode="decimal" name="interest" placeholder="利息" value="{esc(r.get("interest", "") if r.get("interest") is not None else "")}" style="display:none;flex:1"></div>'
@@ -6431,7 +6770,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 + (refund_card if _rf_of else '<input type="hidden" name="refund_of" value="">') +
                 '<div class="chips" id="fieldTabs">' + "".join(f'<button type="button" class="chip cat-cell field-tab{" on" if v and not (x == "报销" and v == "非报销") else ""}" data-f="{x}">{esc(v) if v else x}</button>' for x, v in (("账户", r.get("account","")), ("→", ""), ("账户2", r.get("account2","") or ""), ("成员", r.get("member", DEFAULT_MEMBER)), ("日期", ts[:16]), ("商家", r.get("merchant","")), ("标签", " ".join(r.get("tags") or [])), ("报销", {0: "非报销", 1: "待报销", 2: "已报销"}[_rv]), ("附件", ""))) + '</div>'
                 f'<div class="note-inline"><input name="note" value="{esc(r.get("note", ""))}" placeholder="备注（可留空）"></div>'
-                '<div class="card" id="fieldCat"><h3>分类</h3>' + cat_grid + cat_grid_inc + cat_grid_tran +
+                '<div class="card" id="fieldCat"><h3>分类</h3>' + cat_grid + cat_grid_inc + cat_grid_tran + cat_grid_loan +
                 f'<div id="cat1Wrap" style="display:none"><label>大类</label><div class="combo"><input id="cat1" name="cat1" value="{esc(r.get("cat1", ""))}" placeholder="点选大类" autocomplete="off"><div class="combo-list" id="cat1List"></div></div></div>'
                 f'<div style="display:none"><label>小类</label><div class="combo"><input id="cat2" name="cat2" value="{esc(r.get("cat2", ""))}" placeholder="点选小类" autocomplete="off"><div class="combo-list" id="cat2List"></div></div></div>'
                 '</div>'
@@ -6509,7 +6848,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             self._send(page("明细", "", '<div class="empty">找不到这笔记录</div>'))
             return
         _cls, sign = amt_cls_sign(r)
-        _a1, _a2 = ("转出账户", "转入账户") if r["type"] in ("转账","借出","还款") else (("转入账户", "转出账户") if r["type"] in ("借入","收款") else ("账户", "账户2"))
+        _a1, _a2 = ("转出账户", "转入账户") if effective_type(r) in ("转账","借出","还款") else (("转入账户", "转出账户") if effective_type(r) in ("借入","收款") else ("账户", "账户2"))
         rows = [("时间", r["ts"][:16]), (_a1, r.get("account","")), (_a2, r.get("account2") or ""),
                 ("使用人", r.get("member","")), ("商家", r.get("merchant","") or "无商家"),
                 ("报销", reimburse_label(r) or "非报销"),
@@ -6527,7 +6866,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 + f'<a class="btn" style="flex:1;text-align:center" href="/edit?id={uid}">编辑</a>'
                 + f'<a class="btn btn-ghost btn-sm" style="flex:1;text-align:center" href="/edit?id={uid}&copy=1">复制</a>'
                 f'<a class="btn btn-ghost btn-sm" style="flex:1" href="javascript:history.back()">返回</a></div>')
-        self._send(page(r["type"], r["ledger"], body, tab="month"))
+        self._send(page(effective_type(r), r["ledger"], body, tab="month"))
 
     def _edit_form(self, recs, get):
         uid = get("id", "")
@@ -6584,8 +6923,8 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
         if not r:
             self._redirect("/month")
             return
-        sign = "−" if r["type"] in ("支出", "借出", "还款") and not is_refund(r) else \
-            ("+" if r["type"] in ("收入", "收款", "借入") or is_refund(r) else "")
+        sign = "−" if effective_type(r) in ("支出", "借出", "还款") and not is_refund(r) else \
+            ("+" if effective_type(r) in ("收入", "收款", "借入") or is_refund(r) else "")
         acct = r.get("account", "") + ((" → " + r["account2"]) if r.get("account2") else "")
         rows = [("类别", cat_label(r)), ("金额", f"{sign}¥{money(r['amount'])}"),
                 ("时间", r["ts"][:16]), ("账户", acct), ("账本", r["ledger"]),
@@ -6600,6 +6939,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 + '</div>'
                 f'<form method="post" action="/delete">'
                 f'<input type="hidden" name="id" value="{esc(uid)}">'
+f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 '<div class="form-actions" style="display:flex;gap:8px">'
                 f'<a class="btn btn-ghost btn-sm" style="flex:1" '
                 f'href="/record?id={esc(uid)}">取消</a>'
@@ -6608,6 +6948,11 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
         self._send(page("删除确认", r["ledger"], body, tab="month"))
 
     def _delete_post(self, recs, get):
+        try:
+            check_confirm_token(get("confirm_token"))
+        except ValueError as _ex:
+            self._bad_request(str(_ex))
+            return
         uid = get("id", "")
         r = next((x for x in recs if x["uuid"] == uid), None)
         if r:
@@ -6615,6 +6960,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             tomb["deleted"] = True
             tomb["updated_at"] = now_str()
             append_record(tomb)
+            audit_log("delete", f"删除记录 {uid}（进回收站）")
             self._redirect(f"/month?ledger={quote(r['ledger'])}&ym={r['ts'][:7]}")
         else:
             self._redirect("/month")
@@ -6698,59 +7044,48 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
         self._send(data, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", name)
 
     def _read_upload(self):
-        """极简 multipart 解析：返回第一个文件字段的 bytes。"""
+        """只取第一个文件字段的 bytes（导入空间/同步包用），复用精确切分与 body 上限。"""
         ctype = self.headers.get("Content-Type") or ""
-        n = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(n)
+        raw = self._read_body()
         if "multipart/form-data" not in ctype:
             return raw
-        boundary = ctype.split("boundary=")[-1].strip().strip('"').encode()
-        for part in raw.split(b"--" + boundary):
-            if b"filename=" in part:
-                head, _, body = part.partition(b"\r\n\r\n")
-                return body[:-2] if body.endswith(b"\r\n") else body
+        boundary = _multipart_boundary(ctype)
+        if not boundary:
+            self._bad_request("multipart 缺少 boundary")
+        for _nm, _fn, _ct, body in _iter_multipart(raw, boundary):
+            if _fn is not None:
+                if not _safe_upload_name(_fn):
+                    self._bad_request("上传文件名不合法")
+                return body
         return b""
 
     def _read_multipart(self):
         """完整 multipart 解析：返回 (form_fields_dict, list_of_file_dicts)。
         每个 file dict: {name, filename, content_type, bytes}。"""
         ctype = self.headers.get("Content-Type") or ""
-        n = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(n)
-        fields = {}
-        files = []
+        raw = self._read_body()
+        fields, files = {}, []
         if "multipart/form-data" not in ctype:
             # 普通 form
             for k, v in parse_qs(raw.decode("utf-8", errors="replace")).items():
                 fields[k] = v[0]
             return fields, files
-        boundary = ctype.split("boundary=")[-1].strip().strip('"').encode()
-        for part in raw.split(b"--" + boundary):
-            if not part or part in (b"", b"--"):
-                continue
-            head, _, body = part.partition(b"\r\n\r\n")
-            if body.endswith(b"\r\n"):
-                body = body[:-2]
-            head_str = head.decode("latin-1", errors="replace")
-            cd = ""
-            ct = ""
-            for _line in head_str.split("\r\n"):
-                if _line.lower().startswith("content-disposition:"):
-                    cd = _line.split(":", 1)[1].strip()
-                elif _line.lower().startswith("content-type:"):
-                    ct = _line.split(":", 1)[1].strip()
-            _fn_m = re.search(r'filename="([^"]*)"', cd)
-            _nm_m = re.search(r'name="([^"]*)"', cd)
-            if not _nm_m:
-                continue
-            _nm = _nm_m.group(1)
-            if _fn_m:
-                _fn = _fn_m.group(1)
-                files.append({"name": _nm, "filename": _fn, "content_type": ct, "bytes": body})
+        boundary = _multipart_boundary(ctype)
+        if not boundary:
+            self._bad_request("multipart 缺少 boundary")
+        for nm, fn, ct, body in _iter_multipart(raw, boundary):
+            if fn is None:
+                fields[nm] = body.decode("utf-8", errors="replace")
+            elif not _safe_upload_name(fn):
+                self._bad_request("上传文件名不合法")
+            elif len(body) > MAX_BODY:
+                self._bad_request("单个附件过大")
             else:
-                fields[_nm] = body.decode("utf-8", errors="replace")
+                files.append({"name": nm, "filename": fn,
+                              "content_type": ct, "bytes": body})
         return fields, files
 
+    @_serialized
     def do_POST(self):
         recs = load_records()
         u = urlparse(self.path)
@@ -6799,6 +7134,10 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             _back = "/settings/" + (ENTITY_SECTION.get(_kind) or _sec)
             try:
                 _act = get("action")
+                if _act in ("delete_entity", "migrate_entity", "trash_purge",
+                            "record_purge", "delete_space", "merge_space",
+                            "conflict_batch"):
+                    check_confirm_token(get("confirm_token"))
                 if _act == "add_entity":
                     _e = add_entity(recs, _kind, get("name", ""), group=get("group", ""),
                                     cat_kind=get("cat_kind", ""), parent=get("parent", ""))
@@ -6994,6 +7333,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                     purge_record(get("record_id", ""))
                     _msg = "已彻底删除这笔记录（已备份）"
                     _back = "/settings/trash"
+                audit_log(_act, _msg)
                 self._redirect(_back + "?msg=" + quote(_msg))
             except ValueError as _ex:
                 self._redirect(_back + "?err=" + quote(str(_ex)))
@@ -7009,7 +7349,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                     if _k in DEFAULT_CATEGORIES["expense"]:
                         _kept["expense"][_k] = [x for x in _subs
                                                  if x in DEFAULT_CATEGORIES["expense"][_k]]
-                for _kind in ("income", "transfer", "loan"):
+                for _kind in ("income", "transfer"):
                     _kept[_kind] = [x for x in _cur.get(_kind, [])
                                     if x in DEFAULT_CATEGORIES[_kind]]
                 CONFIG["categories"] = _kept
@@ -7031,8 +7371,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                     {h for h in form.get("ignore", []) if h in valid}
                     | {h for h in CONFIG.get("ignore_balance", []) if h not in valid})
             _cats = CONFIG.setdefault("categories", {})
-            for _key, _field in (("income", "income_cats"), ("transfer", "transfer_cats"),
-                                 ("loan", "loan_cats")):
+            for _key, _field in (("income", "income_cats"), ("transfer", "transfer_cats")):
                 _vals = [x.strip() for x in get(_field, "").splitlines() if x.strip()]
                 if _vals:
                     _cats[_key] = _vals
@@ -7072,11 +7411,11 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 self._redirect("/reimburse")
                 return
             try:
-                amt = round(float(get("amount", "0") or 0), 2)
+                amt = fnum(get("amount", "0") or 0)
             except ValueError:
                 amt = 0.0
             if amt <= 0:
-                amt = round(sum(float(r["amount"]) for r in sel), 2)
+                amt = fnum(sum(dec(r["amount"]) for r in sel))
             d = get("date", "") or datetime.now().strftime("%Y-%m-%d")
             try:
                 datetime.strptime(d, "%Y-%m-%d")
@@ -7086,7 +7425,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             ledger = get("ledger", default_ledger())
             account = get("account", "现金") or "现金"
             user_note = get("note", "")
-            parts = [f"{r['ts'][:10]} {cat_label(r)} ¥{money(float(r['amount']))}"
+            parts = [f"{r['ts'][:10]} {cat_label(r)} ¥{money(dec(r['amount']))}"
                      for r in sorted(sel, key=lambda x: x["ts"])]
             auto = f"报销 {len(sel)} 笔：" + "；".join(parts)
             note = (user_note + " " + auto).strip() if user_note else auto
@@ -7140,9 +7479,14 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             _orig = next((x for x in recs if x["uuid"] == _rf_of), None)
             if not _orig or _orig["type"] != "支出" or is_refund(_orig):
                 _rf_of = None
-        _amt = round(float(_g("amount", "0") or 0), 2)
-        if _g("interest_included") == "1" and _g("interest"):
-            _amt = round(_amt - float(_g("interest")), 2)
+        try:
+            _amt_d = strict_amount(_g("amount", "0") or 0, "金额")
+            if _g("interest_included") == "1" and _g("interest"):
+                _amt_d -= strict_amount(_g("interest"), "利息")
+        except ValueError as _ex:
+            self._bad_request(str(_ex))
+            return
+        _amt = fnum(_amt_d)
         if _rf_of and _amt < 0:
             _amt = -_amt
         rec = {
@@ -7153,7 +7497,8 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             "cat1": _g("cat1", ""),
             "cat2": _g("cat2", ""),
             "amount": _amt,
-            "interest": (round(float(_g("interest")), 2) if _g("interest") else None),
+            "interest": (fnum(strict_amount(_g("interest"), "利息"))
+                         if _g("interest") else None),
             "account": _g("account", ""),
             "account2": _g("account2") or None,
             "merchant": _g("merchant", ""),
@@ -7167,12 +7512,22 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
             "updated_at": now_str(),
             "deleted": False,
         }
-        # 类别兜底：转账/借贷没有大类，小类为空时自动补默认子类，避免空类别落库
-        if not rec.get("cat2"):
-            if rec.get("type") == "转账":
-                rec["cat2"] = ((CONFIG.get("categories", {}).get("transfer") or ["转账"])[0])
-            elif rec.get("type") in ("借入", "借出", "还款", "收款"):
-                rec["cat2"] = rec["type"]
+        # 借贷并入转账：表单语义类型借入/借出/还款/收款落库为 type=转账+cat1
+        normalize_record_type(rec)
+        # 类别兜底：cat2 为空补默认子类；借贷 cat2 是细分小类，允许留空
+        if not rec.get("cat2") and effective_type(rec) not in LOAN_TYPES:
+            _tc = CONFIG.get("categories", {})
+            _t = rec.get("type")
+            if _t == "转账":
+                rec["cat1"] = ""
+                rec["cat2"] = ((_tc.get("transfer") or DEFAULT_CATEGORIES["transfer"])[0])
+            elif _t == "收入":
+                rec["cat2"] = ((_tc.get("income") or DEFAULT_CATEGORIES["income"])[0])
+            elif _t == "支出":
+                # 支出取默认大类下的第一个小类；大类也空则补一个兜底大类
+                _big = next(iter((_tc.get("expense") or DEFAULT_CATEGORIES["expense"])), "其他")
+                rec["cat1"] = rec.get("cat1") or _big
+                rec["cat2"] = ((_tc.get("expense") or DEFAULT_CATEGORIES["expense"])[_big] or ["其他支出"])[0]
         # 附件处理：新上传文件 + 保留原有 + 减去勾选删除的
         _uuid = rec["uuid"]
         _existing = list(old.get("attachments", []) or []) if old else []
@@ -7196,14 +7551,14 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
         rec["attachments"] = _keep + _save
         append_record(rec)
         if u.path == "/add" and rec.get("interest"):
-            _is_exp = rec["type"] in ("还款", "借入")
+            _is_exp = effective_type(rec) in ("还款", "借入")
             append_record({
                 "uuid": str(_uuid.uuid4()), "ts": rec["ts"], "ledger": rec["ledger"],
                 "type": "支出" if _is_exp else "收入",
                 "cat1": "投资" if _is_exp else "", "cat2": "利息支出" if _is_exp else "利息",
                 "amount": rec["interest"], "interest": None,
                 "account": rec["account"], "account2": None, "merchant": "",
-                "tags": [], "note": f"{rec['type']}利息", "member": rec["member"],
+                "tags": [], "note": f"{effective_type(rec)}利息", "member": rec["member"],
                 "reimburse": 0, "refund_of": None, "source": "manual",
                 "updated_at": now_str(), "deleted": False})
         if u.path == "/edit":
