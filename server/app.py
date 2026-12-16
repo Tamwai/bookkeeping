@@ -42,7 +42,7 @@ if getattr(sys, "frozen", False) and os.environ.get("BOOKKEEP_EXTERNAL") != "0" 
 import zipfile
 from datetime import date, datetime, timedelta
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -112,6 +112,33 @@ def check_confirm_token(tok):
         raise ValueError("确认已失效，请刷新页面后重新操作")
 
 
+# 待确认操作暂存：第一次 POST 只存下表单并 303 跳到 GET 确认页（PRG），
+# 确认页不再是 POST 返回的页面。否则删除后按返回会回到那个 POST 页面，
+# WebView 无缓存（页面 no-store）就报 net::ERR_CACHE_MISS。
+_PENDING_CONFIRMS = {}
+
+
+def new_pending_confirm(path, form):
+    import secrets
+    cid = secrets.token_urlsafe(16)
+    with _state_lock:
+        now = time.time()
+        for k in [k for k, v in _PENDING_CONFIRMS.items() if v["exp"] < now]:
+            _PENDING_CONFIRMS.pop(k, None)
+        if len(_PENDING_CONFIRMS) > 100:
+            for k in list(_PENDING_CONFIRMS)[:20]:
+                _PENDING_CONFIRMS.pop(k, None)
+        _PENDING_CONFIRMS[cid] = {"path": path,
+                                  "form": {k: list(v) for k, v in form.items()},
+                                  "exp": now + 3600, "done": False, "back": ""}
+    return cid
+
+
+def pending_confirm(cid):
+    with _state_lock:
+        return _PENDING_CONFIRMS.get(cid or "")
+
+
 def audit_log(action, detail=""):
     """破坏性/写操作审计日志（同步文件夹根目录 audit.jsonl，不进同步包）。"""
     try:
@@ -125,6 +152,19 @@ def audit_log(action, detail=""):
 HERE = os.environ.get("BOOKKEEP_HOME") or (
     os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False)
     else os.path.dirname(os.path.abspath(__file__)))
+
+
+def sync_display_dir():
+    """同步页要告诉用户同步哪个目录：手机端 HERE 是 App 内部副本目录，
+    真正的同步文件夹在 BOOKKEEP_DATA 指向的外部目录。"""
+    data = os.environ.get("BOOKKEEP_DATA")
+    if data:
+        d = os.path.dirname(os.path.abspath(data))
+        if os.path.basename(d) == "default" and \
+                os.path.basename(os.path.dirname(d)) == "spaces":
+            d = os.path.dirname(os.path.dirname(d))
+        return d
+    return HERE
 
 # 诊断：当前加载的 app.py 路径，用于排查 exe 是否读到了外置 app.py
 APP_PY_LOADED = os.environ.get("BOOKKEEP_APP_PY") or os.path.abspath(
@@ -256,6 +296,60 @@ TYPES = ["支出", "收入", "转账"]
 LOAN_TYPES = ("借入", "借出", "还款", "收款")
 # 界面/搜索用的语义类型：借贷是转账的 cat1 细分，落库 type 只有三种
 SEMANTIC_TYPES = ["支出", "收入", "转账", "借入", "借出", "还款", "收款"]
+# 转账大类固定（不可改名删除，只能改小类）；支出/收入大类可新增改名删除
+INCOME_GROUPS = {
+    "工作收入": ["工资薪水", "奖金", "兼职外快", "福利补贴"],
+    "经营收入": ["营业收入", "销售款"],
+    "投资收入": ["利息", "股票", "基金", "分红", "租金"],
+    "往来收入": ["应收款", "报销款", "公积金"],
+    "人情收入": ["红包", "礼金"],
+    "其他收入": ["退款返款", "漏记款", "赔付款", "其他收入"],
+}
+INCOME_CAT1 = {sub: grp for grp, subs in INCOME_GROUPS.items() for sub in subs}
+TRANSFER_GROUPS = ["转账", "借入", "借出", "还款", "收款"]
+FIXED_CAT1 = {"transfer": list(TRANSFER_GROUPS)}
+
+
+def income_group(cat2, cat1=""):
+    # 收入大类可改：记录里已有大类就以它为准（改名后的新名不能被默认分组覆盖）；
+    # 旧数据 cat1 为空或旧占位「收入」时才按小类查默认分组
+    if cat1 and cat1 != "收入":
+        return cat1
+    return INCOME_CAT1.get(cat2 or "", "其他收入")
+
+
+def cat_dict(kind, raw=None):
+    """类别配置统一成 大类->[小类] dict（兼容旧 income/transfer 平铺 list）。"""
+    if raw is None:
+        raw = (CONFIG.get("categories", {}) or {}).get(kind)
+    if isinstance(raw, dict):
+        out = {k: list(v or []) for k, v in raw.items()}
+    elif isinstance(raw, list):
+        out = {}
+        if kind == "income":
+            for v in raw:
+                out.setdefault(income_group(v), []).append(v)
+        elif kind == "transfer":
+            out["转账"] = [v for v in raw if v not in LOAN_TYPES]
+        else:
+            out = {"": list(raw)}
+    else:
+        out = {}
+    # 转账固定大类补齐（顺序固定），借贷小类默认同名（小类必填、显示去重）
+    for grp in FIXED_CAT1.get(kind, []):
+        out.setdefault(grp, [])
+    if kind in FIXED_CAT1:
+        out = {grp: out.get(grp, []) for grp in FIXED_CAT1[kind]}
+    if kind == "transfer":
+        for grp in LOAN_TYPES:
+            # 借贷默认同名小类固定：不可改名删除，整表编辑删掉也自动补回
+            subs = out.get(grp) or []
+            if grp not in subs:
+                subs.insert(0, grp)
+            out[grp] = subs
+        if not out.get("转账"):
+            out["转账"] = ["转账"]
+    return out
 
 
 def effective_type(r):
@@ -269,17 +363,24 @@ def effective_type(r):
 
 
 def normalize_record_type(r):
-    """落库归一化：借贷四类 -> type=转账、cat1=原type；cat2 同名占位清掉，
-    原 cat2 有细分信息（人情/入伙等）则保留。幂等。"""
+    """落库归一化：借贷四类 -> type=转账、cat1=原type、cat2 空填同名小类；
+    普通转账 cat1=转账；收入 cat1 空时按默认六组补齐。幂等。"""
     t = r.get("type")
     if t in LOAN_TYPES:
         r["type"] = "转账"
         r["cat1"] = t
-        if (r.get("cat2") or "") == t:
-            r["cat2"] = ""
-    elif t == "转账" and (r.get("cat1") or "") in LOAN_TYPES:
-        if (r.get("cat2") or "") == r.get("cat1"):
-            r["cat2"] = ""
+        if not (r.get("cat2") or ""):
+            r["cat2"] = t
+    elif t == "转账":
+        if (r.get("cat1") or "") in LOAN_TYPES:
+            if not (r.get("cat2") or ""):
+                r["cat2"] = r["cat1"]
+        else:
+            r["cat1"] = "转账"
+            if not (r.get("cat2") or ""):
+                r["cat2"] = "转账"
+    elif t == "收入":
+        r["cat1"] = income_group(r.get("cat2"), r.get("cat1") or "")
     return r
 # 已删除账户名单在 config.json 的 deleted_accounts 里（个人数据不进代码库）
 DELETED_ACCOUNTS = set(CONFIG.get("deleted_accounts", []))
@@ -352,8 +453,8 @@ def _new_space_config():
         "ledgers": ["日常账本"],
         "categories": _copy.deepcopy(DEFAULT_CATEGORIES),
         "custom_accounts": list(DEFAULT_ACCOUNTS),
-        "account_groups": {"现金": "现金", "银行卡": "现金", "信用卡": "信用卡",
-                           "支付宝": "现金", "微信": "现金", "公积金": "投资账户"},
+        "account_groups": {"现金": "现金", "银行卡": "存款账户", "信用卡": "信用卡",
+                           "支付宝": "存款账户", "微信": "存款账户", "公积金": "投资账户"},
         "members": list(DEFAULT_MEMBERS),
         "tags": list(DEFAULT_TAGS),
         "merchants": [],
@@ -748,12 +849,12 @@ def merge_spaces(source_id, target_id):
                 cur.append(v)
         exp[parent] = cur
     for kind in ("income", "transfer"):
-        cur = list(cats.get(kind, []) or [])
-        for v in src_cats.get(kind, []) or []:
-            if v not in cur:
-                cur.append(v)
-        if cur:
-            cats[kind] = cur
+        cur = cat_dict(kind, cats.get(kind))
+        for grp, subs in cat_dict(kind, src_cats.get(kind)).items():
+            for v in subs or []:
+                if v not in cur.setdefault(grp, []):
+                    cur[grp].append(v)
+        cats[kind] = cur
     with open(tgt_cfg_path, "w", encoding="utf-8") as f:
         json.dump(tgt_cfg, f, ensure_ascii=False, indent=1)
         f.write("\n")
@@ -970,6 +1071,8 @@ def update_account_settings(name, group, hide, ignore, statement_day,
         CONFIG.setdefault("account_groups", {})[name] = group
         ACCT_GROUP_MAP[name] = group
     for key, on in (("hidden_accounts", hide), ("ignore_balance", ignore)):
+        if on is None:
+            continue  # 开关已移到改名上方单独保存，保存账户设置时不误清
         lst = [x for x in _cfg_list(key) if x != name]
         if on:
             lst.append(name)
@@ -1047,11 +1150,13 @@ ACCT_GROUP_MAP = CONFIG.setdefault("account_groups", {})
 
 def acct_group(a):
     """账户分组（表单 chips、账户页、设置页共用）。先查映射表，查不到的按名字兜底。"""
-    if a in ACCT_GROUP_MAP:
+    if a in ACCT_GROUP_MAP and ACCT_GROUP_MAP[a] in ("现金", "存款账户", "信用卡", "投资账户", "储值卡", "固定资产", "应收应付"):
         return ACCT_GROUP_MAP[a]
     if "花呗" in a or "白条" in a or "信用卡" in a:
         return "信用卡"
-    if a.startswith("现金") or "储蓄卡" in a:
+    if "储蓄卡" in a or "借记卡" in a or "存款" in a or a in ("支付宝", "微信", "银行卡") or "支付宝余额" in a or "微信余额" in a:
+        return "存款账户"
+    if a.startswith("现金"):
         return "现金"
     if "基金" in a or "股权" in a or "公积金" in a:
         return "投资账户"
@@ -1074,9 +1179,10 @@ DEFAULT_CATEGORIES = {
         "人情": ["红包礼金", "请客送礼"],
         "其他": ["利息支出", "保险费", "税费手续费", "漏记款", "其他支出"],
     },
-    "income": ["工资薪水", "奖金", "兼职外快", "利息", "红包", "报销款", "退款返款",
-               "租金", "分红", "其他收入"],
-    "transfer": ["转账", "投资", "赎回", "存钱", "取钱"],
+    "income": {k: list(v) for k, v in INCOME_GROUPS.items()},
+    "transfer": {"转账": ["转账", "投资", "赎回", "存钱", "取钱"],
+                 "借入": ["借入"], "借出": ["借出"],
+                 "还款": ["还款"], "收款": ["收款"]},
 }
 DEFAULT_ACCOUNTS = ["现金", "银行卡", "信用卡", "支付宝", "微信", "公积金"]
 DEFAULT_MEMBERS = ["自己", "家庭公共"]
@@ -1089,7 +1195,7 @@ def _src_badge(is_builtin):
 
 def _cat_is_builtin(kind, name, parent=""):
     d = DEFAULT_CATEGORIES.get(kind, {})
-    if kind == "expense":
+    if isinstance(d, dict):
         return name in d.get(parent, []) or (not parent and name in d)
     return name in d
 
@@ -1203,9 +1309,90 @@ def load_records(force=False):
     return recs
 
 
+# ===== 变更记录（history）：所有字段变更标准化记录，可单条/批量恢复 =====
+HISTORY_FIELDS = ("ts", "ledger", "type", "cat1", "cat2", "amount", "interest",
+                  "account", "account2", "merchant", "tags", "note", "member",
+                  "reimburse", "refund_of", "reimburse_of", "attachments",
+                  "source", "deleted")
+HISTORY_LABELS = {"ts": "时间", "ledger": "账本", "type": "类型", "cat1": "大类",
+                  "cat2": "小类", "amount": "金额", "interest": "利息",
+                  "account": "账户", "account2": "账户2", "merchant": "商家",
+                  "tags": "标签", "note": "备注", "member": "使用人",
+                  "reimburse": "报销", "refund_of": "退款关联",
+                  "reimburse_of": "报销关联", "attachments": "附件",
+                  "source": "来源", "deleted": "状态"}
+
+
+def _hist_key(e):
+    return json.dumps(e, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def merge_history(*hists):
+    """合并多份 history：按条目内容去重，按时间排序（同步合并用）。"""
+    out, seen = [], set()
+    for h in hists:
+        for e in (h or []):
+            if not isinstance(e, dict) or not e.get("at"):
+                continue
+            k = _hist_key(e)
+            if k not in seen:
+                seen.add(k)
+                out.append(e)
+    out.sort(key=lambda e: str(e.get("at") or ""))
+    return out
+
+
+def _hist_now():
+    return datetime.now().strftime("%Y-%m-%dT%H:%M:%S.%f")
+
+
+def _hist_diff(old, new, at=None):
+    """对比两版记录，生成字段变更条目 [{at,field,old,new}]；
+    删除/恢复记事件条目 {at,event,field,old,new}。"""
+    at = at or _hist_now()
+    out = []
+    for f in HISTORY_FIELDS:
+        ov, nv = old.get(f), new.get(f)
+        if ov == nv:
+            continue
+        # 空值等价（旧记录缺字段 vs 新表单空值）不算变更
+        if ov in (None, "", []) and nv in (None, "", []):
+            continue
+        if f == "source" and not ov:
+            continue
+        if f == "deleted":
+            out.append({"at": at, "event": "delete" if nv else "restore",
+                        "field": "deleted", "old": bool(ov), "new": bool(nv)})
+        else:
+            out.append({"at": at, "field": f, "old": ov, "new": nv})
+    return out
+
+
+def _attach_history(rec, prev):
+    """给新版本挂 history：合并旧版与自带 history，再补本次字段变更。"""
+    base = merge_history((prev or {}).get("history"), rec.get("history"))
+    if prev is None:
+        if not any(e.get("event") == "create" for e in base):
+            base.append({"at": _hist_now(),
+                         "event": "create", "field": "_event",
+                         "old": None, "new": "创建"})
+    else:
+        have = {_hist_key(e) for e in base}
+        for e in _hist_diff(prev, rec):
+            if _hist_key(e) not in have:
+                base.append(e)
+    rec["history"] = merge_history(base)
+    return rec
+
+
 def append_record(rec):
-    """追加一行到 JSONL，并更新内存状态。新版本打上本设备 device_id（同步合并用）。"""
+    """追加一行到 JSONL，并更新内存状态。新版本打上本设备 device_id（同步合并用）。
+    变更记录在这里统一生成：与上一版对比，所有字段变更自动记入 history，
+    编辑/删除/恢复/报销状态变化/冲突恢复都覆盖。"""
     normalize_record_type(rec)
+    load_records()
+    _prev = _state.get("by_uuid", {}).get(rec.get("uuid"))
+    _attach_history(rec, dict(_prev) if _prev else None)
     rec["device_id"] = device_id()
     os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
     line = json.dumps(rec, ensure_ascii=False)
@@ -1336,16 +1523,36 @@ def merge_records(incoming, source="", force_conflicts=False):
             local[u] = r
             stats["deleted" if r.get("deleted") else "added"] += 1
             continue
-        if _same_record(cur, r):
+        _merged_hist = merge_history(cur.get("history"), r.get("history"))
+        if _same_record(cur, r) or _same_record(
+                {k: v for k, v in cur.items() if k != "history"},
+                {k: v for k, v in r.items() if k != "history"}):
+            # 内容相同只差 history：把两边变更记录并起来留存
+            if _merged_hist != (cur.get("history") or []):
+                _keep = dict(cur)
+                _keep["history"] = _merged_hist
+                winners.append(_keep)
+                local[u] = _keep
             stats["ignored"] += 1
             continue
         if _ver_key(r) > _ver_key(cur):
             winner, loser = r, cur
+            # 同步合并 history：两边变更记录取并集，胜者相对败者的字段
+            # 变更若没记过（旧版本设备改的）补记一条
+            winner["history"] = merge_history(
+                _merged_hist,
+                _hist_diff(loser, winner,
+                           at=winner.get("updated_at") or now_str()))
             winners.append(r)
             local[u] = r
             stats["deleted" if r.get("deleted") else "updated"] += 1
         else:
             winner, loser = cur, r
+            if _merged_hist != (cur.get("history") or []):
+                _keep = dict(cur)
+                _keep["history"] = _merged_hist
+                winners.append(_keep)
+                local[u] = _keep
             stats["ignored"] += 1
         # 冲突判定：两边内容不同、修改时间接近，说明可能同时改过同一笔
         try:
@@ -2138,13 +2345,15 @@ def write_xlsx(rows, headers):
 # ===== 通用实体管理：账户/账本/类别/商家/成员/标签的增删改、迁移、回收站 =====
 # 规则：有数据的实体不能直接删除，必须先选迁移目标把记录迁走，再进回收站；
 # 改名/迁移批量改记录前自动备份 records 文件，笔数与金额合计不变。
-ACCOUNT_GROUPS = ["现金", "信用卡", "投资账户", "储值卡", "固定资产", "应收应付"]
+ACCOUNT_GROUPS = ["现金", "存款账户", "信用卡", "投资账户", "储值卡", "固定资产", "应收应付"]
 ENTITY_KINDS = {"account": "账户", "ledger": "账本", "category": "类别",
                 "merchant": "商家", "member": "成员", "tag": "标签"}
 ENTITY_SECTION = {"account": "accounts", "ledger": "ledgers", "category": "cats",
                   "merchant": "merchants", "member": "members", "tag": "tags"}
-CAT_KINDS = {"expense1": "支出大类", "expense2": "支出小类", "income": "收入类别",
-             "transfer": "转账类别"}
+CAT_KINDS = {"expense1": "支出大类", "expense2": "支出小类",
+             "income1": "收入大类", "income2": "收入小类",
+             "transfer1": "转账大类", "transfer2": "转账小类",
+             "income": "收入类别", "transfer": "转账类别"}
 _CUSTOM_KEY = {"account": "custom_accounts", "merchant": "merchants",
                "member": "members", "tag": "tags"}
 
@@ -2170,12 +2379,26 @@ def parse_entity(s):
     return {"kind": "", "cat_kind": "", "parent": "", "name": s or ""}
 
 
+def cat_search_href(e):
+    """类别管理笔数链接：进搜索页按该类别精确筛选（与 entity_count 同口径）。"""
+    return "/search?cat=" + quote(encode_entity(
+        e["kind"], e["name"], e["cat_kind"], e["parent"]))
+
+
 def entity_label(e):
     if e["kind"] == "category":
-        if e["cat_kind"] == "expense2":
-            return f"支出：{e['parent']}/{e['name']}"
+        if e["cat_kind"].endswith("2"):
+            _t = {"expense2": "支出", "income2": "收入", "transfer2": "转账"}.get(e["cat_kind"], "")
+            return f"{_t}：{e['parent']}/{e['name']}"
         return f"{CAT_KINDS.get(e['cat_kind'], '类别')}：{e['name']}"
     return f"{ENTITY_KINDS.get(e['kind'], '')}：{e['name']}"
+
+
+def _is_fixed_loan_sub(e):
+    """借入/借出/还款/收款的默认同名小类：固定，不可改名删除，
+    只能在其大类下新增其他小类（如车贷/垫付）。"""
+    return (e.get("kind") == "category" and e.get("cat_kind") == "transfer2"
+            and e.get("parent") in LOAN_TYPES and e.get("name") == e.get("parent"))
 
 
 def _cat_entities(recs):
@@ -2194,8 +2417,10 @@ def _cat_entities(recs):
         for s in subs or []:
             add("expense2", big, s)
     for kind in ("income", "transfer"):
-        for s in cfg.get(kind) or []:
-            add(kind, "", s)
+        for grp, subs in cat_dict(kind, cfg.get(kind)).items():
+            add(kind + "1", "", grp)
+            for s in subs or []:
+                add(kind + "2", grp, s)
     for r in recs:
         t = r.get("type")
         if t == "支出":
@@ -2203,13 +2428,16 @@ def _cat_entities(recs):
                 add("expense1", "", r["cat1"])
             if r.get("cat2"):
                 add("expense2", r.get("cat1") or "", r["cat2"])
-        elif t == "收入" and r.get("cat2"):
-            add("income", "", r["cat2"])
-        elif t == "转账":
-            if (r.get("cat1") or "") in LOAN_TYPES:
-                add("transfer", "借贷", r["cat1"])
+        elif t == "收入":
+            grp = income_group(r.get("cat2"), r.get("cat1") or "")
+            add("income1", "", grp)
             if r.get("cat2"):
-                add("transfer", "", r["cat2"])
+                add("income2", grp, r["cat2"])
+        elif t == "转账":
+            grp = r.get("cat1") if (r.get("cat1") or "") in TRANSFER_GROUPS else "转账"
+            add("transfer1", "", grp)
+            if r.get("cat2"):
+                add("transfer2", grp, r["cat2"])
     return out
 
 
@@ -2256,8 +2484,20 @@ def _rec_matches(r, e):
         if ck == "expense2":
             return (r.get("type") == "支出" and (r.get("cat2") or "") == name
                     and (r.get("cat1") or "") == e["parent"])
+        if ck == "income1":
+            return r.get("type") == "收入" and income_group(r.get("cat2"), r.get("cat1") or "") == name
+        if ck == "income2":
+            return (r.get("type") == "收入" and (r.get("cat2") or "") == name
+                    and income_group(r.get("cat2"), r.get("cat1") or "") == e["parent"])
         if ck == "income":
             return r.get("type") == "收入" and (r.get("cat2") or "") == name
+        if ck == "transfer1":
+            grp = r.get("cat1") if (r.get("cat1") or "") in TRANSFER_GROUPS else "转账"
+            return r.get("type") == "转账" and grp == name
+        if ck == "transfer2":
+            grp = r.get("cat1") if (r.get("cat1") or "") in TRANSFER_GROUPS else "转账"
+            return (r.get("type") == "转账" and (r.get("cat2") or "") == name
+                    and grp == e["parent"])
         if ck == "transfer":
             if e.get("parent") == "借贷":
                 return r.get("type") == "转账" and (r.get("cat1") or "") == name
@@ -2300,11 +2540,17 @@ def _transform_rec(r, src, dst):
         elif ck == "expense2":
             nr["cat1"] = dst["parent"]
             nr["cat2"] = dname
+        elif ck in ("income1", "transfer1"):
+            nr["cat1"] = dname
+        elif ck in ("income2", "transfer2"):
+            nr["cat1"] = dst["parent"]
+            nr["cat2"] = dname
         elif ck == "transfer" and src.get("parent") == "借贷":
             nr["cat1"] = dname
         elif ck in ("income", "transfer"):
             nr["cat2"] = dname
     nr["updated_at"] = now_str()
+    _attach_history(nr, r)
     return nr
 
 
@@ -2360,9 +2606,13 @@ def migrate_entity(recs, src, dst):
     if not _entity_exists(recs, dst):
         raise ValueError(f"目标不存在：{entity_label(dst)}")
     n = _batch_apply(recs, src, dst)
-    # 支出大类迁移：源小类并入目标大类类别表，保证记一笔里选得到
-    if src["kind"] == "category" and src["cat_kind"] == "expense1":
-        exp = CONFIG.setdefault("categories", {}).setdefault("expense", {})
+    # 支出/收入大类迁移：源小类并入目标大类类别表，保证记一笔里选得到
+    if src["kind"] == "category" and src["cat_kind"] in ("expense1", "income1"):
+        _k = "expense" if src["cat_kind"] == "expense1" else "income"
+        exp = CONFIG.setdefault("categories", {}).setdefault(_k, {})
+        if _k == "income":
+            exp = cat_dict("income", exp)
+            CONFIG["categories"]["income"] = exp
         subs = exp.setdefault(dst["name"], [])
         for s in exp.get(src["name"], []):
             if s not in subs:
@@ -2406,17 +2656,23 @@ def _rename_in_config(src, new):
     elif kind == "category":
         cats = CONFIG.setdefault("categories", {})
         ck = src["cat_kind"]
-        if ck == "expense1":
-            exp = cats.get("expense") or {}
-            cats["expense"] = {(new if k == name else k): v for k, v in exp.items()}
+        if ck in ("expense1", "income1"):
+            _k = "expense" if ck == "expense1" else "income"
+            exp = cats.get(_k) or {}
+            if _k == "income":
+                exp = cat_dict("income", exp)
+            cats[_k] = {(new if k == name else k): v for k, v in exp.items()}
         elif ck == "expense2":
             subs = (cats.get("expense") or {}).get(src["parent"]) or []
             if name in subs:
                 subs[subs.index(name)] = new
-        elif ck in ("income", "transfer"):
-            lst = cats.get(ck) or []
-            if name in lst:
-                lst[lst.index(name)] = new
+        elif ck in ("income2", "transfer2", "income", "transfer"):
+            kind = ck.rstrip("2")
+            d = cat_dict(kind, cats.get(kind))
+            subs = d.get(src["parent"]) or []
+            if name in subs:
+                subs[subs.index(name)] = new
+            cats[kind] = d
     save_config()
 
 
@@ -2426,8 +2682,11 @@ def rename_entity(recs, src, new):
         raise ValueError("新名字不能为空")
     if new == src["name"]:
         raise ValueError("新名字和原来一样")
-    if src["kind"] == "category" and src.get("parent") == "借贷":
-        raise ValueError("借入/借出/还款/收款是转账的固定细分，不能改名；可迁移数据后删除")
+    if _is_fixed_loan_sub(src):
+        raise ValueError("借贷默认同名小类是固定的，不能改名；只能在其大类下新增其他小类（如车贷/垫付）")
+    if src["kind"] == "category" and (src.get("parent") == "借贷"
+            or src.get("cat_kind") == "transfer1"):
+        raise ValueError("转账大类是固定的，不能改名；只能改其下小类")
     dst = dict(src, name=new)
     if _entity_exists(recs, dst):
         raise ValueError(f"已经有同名的了：{new}（想合并请用数据迁移）")
@@ -2466,8 +2725,20 @@ def add_entity(recs, kind, name, group="", cat_kind="", parent=""):
             if not parent:
                 raise ValueError("支出小类要选所属大类")
             cats.setdefault("expense", {}).setdefault(parent, []).append(name)
-        elif cat_kind in ("income", "transfer"):
-            cats.setdefault(cat_kind, []).append(name)
+        elif cat_kind == "income1":
+            d = cat_dict("income", cats.get("income"))
+            d.setdefault(name, [])
+            cats["income"] = d
+        elif cat_kind == "transfer1":
+            raise ValueError("转账大类是固定的，不能新增；只能在其下加小类")
+        elif cat_kind in ("income2", "transfer2", "income", "transfer"):
+            kind = cat_kind.rstrip("2")
+            d = cat_dict(kind, cats.get(kind))
+            if parent not in d:
+                raise ValueError("小类要选所属大类")
+            if name not in d[parent]:
+                d[parent].append(name)
+            cats[kind] = d
         else:
             raise ValueError("请选择类别类型")
     else:
@@ -2487,6 +2758,10 @@ def _trash_add(kind, name, data):
 def delete_entity(recs, src, target=None):
     """删除实体：有数据必须先迁移到 target；删除后进回收站。返回迁移笔数。"""
     kind, name = src["kind"], src["name"]
+    if _is_fixed_loan_sub(src):
+        raise ValueError("借贷默认同名小类是固定的，不能删除；只能在其大类下新增其他小类（如车贷/垫付）")
+    if kind == "category" and src.get("cat_kind") == "transfer1":
+        raise ValueError("转账大类是固定的，不能删除；只能删其下小类")
     if kind == "ledger" and len(LEDGERS) <= 1 and name in LEDGERS:
         raise ValueError("至少保留一个账本")
     n = entity_count(recs, src)
@@ -2536,16 +2811,24 @@ def delete_entity(recs, src, target=None):
     elif kind == "category":
         cats = CONFIG.setdefault("categories", {})
         ck = src["cat_kind"]
-        if ck == "expense1":
-            data["subs"] = (cats.get("expense") or {}).pop(name, [])
+        if ck in ("expense1", "income1"):
+            _k = "expense" if ck == "expense1" else "income"
+            _d = cats.get(_k) or {}
+            if _k == "income":
+                _d = cat_dict("income", _d)
+                cats["income"] = _d
+            data["subs"] = _d.pop(name, [])
         elif ck == "expense2":
             subs = (cats.get("expense") or {}).get(src["parent"]) or []
             if name in subs:
                 subs.remove(name)
-        elif ck in ("income", "transfer"):
-            lst = cats.get(ck) or []
-            if name in lst:
-                lst.remove(name)
+        elif ck in ("income2", "transfer2", "income", "transfer"):
+            kind = ck.rstrip("2")
+            d = cat_dict(kind, cats.get(kind))
+            subs = d.get(src["parent"]) or []
+            if name in subs:
+                subs.remove(name)
+            cats[kind] = d
     _trash_add(kind, name, data)
     save_config()
     return moved
@@ -2591,8 +2874,11 @@ def restore_trash(entry_id):
     elif kind == "category":
         cats = CONFIG.setdefault("categories", {})
         ck = data.get("cat_kind")
-        if ck == "expense1":
-            exp = cats.setdefault("expense", {})
+        if ck in ("expense1", "income1"):
+            _k = "expense" if ck == "expense1" else "income"
+            if _k == "income":
+                cats["income"] = cat_dict("income", cats.get("income"))
+            exp = cats.setdefault(_k, {})
             subs = exp.setdefault(name, [])
             for s in data.get("subs") or []:
                 if s not in subs:
@@ -2601,9 +2887,14 @@ def restore_trash(entry_id):
             subs = cats.setdefault("expense", {}).setdefault(data.get("parent", ""), [])
             if name not in subs:
                 subs.append(name)
-        elif ck in ("income", "transfer"):
-            if name not in cats.setdefault(ck, []):
-                cats[ck].append(name)
+        elif ck in ("income2", "transfer2", "income", "transfer"):
+            kind = ck.rstrip("2")
+            d = cat_dict(kind, cats.get(kind))
+            parent = data.get("parent") if data.get("parent") in d else \
+                (next(iter(d), "其他收入" if kind == "income" else "转账"))
+            if name not in d[parent]:
+                d[parent].append(name)
+            cats[kind] = d
     CONFIG["trash"] = [x for x in entries if x.get("id") != entry_id]
     save_config()
     return entry
@@ -2650,6 +2941,12 @@ def restore_record(uid):
     nr["deleted"] = False
     nr["updated_at"] = now_str()
     append_record(nr)
+    # 与删除时对称：恢复报销收入，关联的待报销原支出变回已报销
+    for x in reimburse_linked(load_records(), nr, status=1):
+        ex = dict(x)
+        ex["reimburse"] = 2
+        ex["updated_at"] = now_str()
+        append_record(ex)
     return nr
 
 
@@ -2674,6 +2971,160 @@ def purge_record(uid):
             os.fsync(f.fileno())
         os.replace(tmp, DATA_FILE)
         load_records(force=True)
+
+
+def _hist_id(e, occ=0):
+    import hashlib as _hl
+    return _hl.sha1((_hist_key(e) + f"#{occ}").encode("utf-8")).hexdigest()[:16]
+
+
+def history_entries(r):
+    """一条记录的变更条目 [(hist_id, entry)]，按时间正序；同内容条目用序号区分。"""
+    out, seen = [], {}
+    for e in merge_history(r.get("history")):
+        k = _hist_key(e)
+        occ = seen.get(k, 0)
+        seen[k] = occ + 1
+        out.append((_hist_id(e, occ), e))
+    return out
+
+
+def _entity_for_field(field, value, rec):
+    """字段旧值对应的实体 (kind, cat_kind, parent, name)，非实体字段返回 None。"""
+    if value in (None, "", []):
+        return None
+    if field in ("account", "account2"):
+        return ("account", "", "", value)
+    if field in ("member", "merchant", "ledger"):
+        return (field, "", "", value)
+    if field in ("cat1", "cat2"):
+        t = rec.get("type")
+        kind = {"支出": "expense", "收入": "income", "转账": "transfer"}.get(t)
+        if not kind:
+            return None
+        if field == "cat1":
+            return ("category", kind + "1", "", value)
+        return ("category", kind + "2", rec.get("cat1") or "", value)
+    return None
+
+
+def _entity_missing(ent, recs):
+    """实体是否已不存在（被删除/改名后旧值指向空处）。
+    账户在已删除名单里算不存在；类别以类别表+现存记录为准。"""
+    kind, cat_kind, parent, name = ent
+    if kind == "account" and name in DELETED_ACCOUNTS:
+        return True
+    if kind == "ledger":
+        return name not in LEDGERS
+    for x in all_entities(recs, kind):
+        if x["name"] != name:
+            continue
+        if kind == "category" and (x["cat_kind"] != cat_kind
+                                   or (cat_kind.endswith("2")
+                                       and x["parent"] != parent)):
+            continue
+        return False
+    return True
+
+
+def plan_history_restore(items):
+    """items: ["uuid|hist_id", ...]。返回 (计划, 缺失实体列表)。
+    计划: [(record, entry)]；缺失: [(kind,cat_kind,parent,name)] 去重。
+    恢复目标实体已不存在时不直接恢复，先让用户创建或选现有目标。"""
+    recs = load_records()
+    by_uuid = dict(_state.get("by_uuid", {}))
+    plan, missing = [], []
+    for it in items or []:
+        uid, _, hid = str(it).partition("|")
+        r = by_uuid.get(uid)
+        if not r:
+            continue
+        entry = next((e for i, e in history_entries(r) if i == hid), None)
+        if not entry or entry.get("event") == "create":
+            continue
+        plan.append((r, entry))
+        # 以恢复后的类型/大类判断类别实体
+        probe = dict(r)
+        for _r, _e in plan:
+            if _r["uuid"] == uid and _e.get("field") in ("type", "cat1"):
+                probe[_e["field"]] = _e.get("old")
+        vals = entry.get("old") if entry.get("field") == "tags" else [entry.get("old")]
+        for v in (vals or []):
+            ent = _entity_for_field(
+                "tag" if entry.get("field") == "tags" else entry.get("field"),
+                v, probe)
+            if entry.get("field") == "tags" and v:
+                ent = ("tag", "", "", v)
+            if ent and _entity_missing(ent, recs) and ent not in missing:
+                missing.append(ent)
+    return plan, missing
+
+
+def apply_history_restore(items, resolutions=None):
+    """按计划恢复旧值。resolutions: {(kind,cat_kind,parent,name): ("create",)
+    / ("use", 目标entity dict) / ("skip",)}。
+    返回 (恢复条目数, 改动记录数, 跳过条目数)。恢复本身也记入 history，可再撤销。"""
+    resolutions = resolutions or {}
+    plan, missing = plan_history_restore(items)
+    # 先处理缺失实体：创建或记下替代目标
+    subst = {}
+    for ent in missing:
+        res = resolutions.get(ent) or ("skip",)
+        kind, cat_kind, parent, name = ent
+        if res[0] == "create":
+            try:
+                if kind == "category" and cat_kind.endswith("2") and parent:
+                    # 小类所属大类也不存在时先建大类（转账大类固定除外）
+                    pk = cat_kind[:-1] + "1"
+                    if pk != "transfer1" and _entity_missing(
+                            ("category", pk, "", parent), load_records()):
+                        add_entity(load_records(), "category", parent,
+                                   cat_kind=pk)
+                add_entity(load_records(), kind, name,
+                           group=acct_group(name) if kind == "account" else "",
+                           cat_kind=cat_kind, parent=parent)
+            except ValueError:
+                pass  # 已存在等情况忽略，下面再校验
+            if _entity_missing(ent, load_records()):
+                subst[ent] = None  # 创建失败（如转账大类）则跳过该条
+        elif res[0] == "use":
+            subst[ent] = res[1]
+        else:
+            subst[ent] = None
+    # 同一记录多条：按时间倒序应用，最终落到最早的旧值
+    plan.sort(key=lambda x: str(x[1].get("at") or ""), reverse=True)
+    by_rec, applied, skipped = {}, 0, 0
+    for r, entry in plan:
+        nr = by_rec.setdefault(r["uuid"], dict(r))
+        field, old = entry.get("field"), entry.get("old")
+        probe = dict(nr)
+        vals = old if field == "tags" else [old]
+        new_vals, ok = [], True
+        for v in (vals or []):
+            ent = (("tag", "", "", v) if field == "tags" and v
+                   else _entity_for_field(field, v, probe))
+            if ent and ent in subst:
+                if subst[ent] is None:
+                    ok = False
+                    break
+                tgt = subst[ent]
+                if field == "cat2" and tgt.get("parent"):
+                    nr["cat1"] = tgt["parent"]
+                v = tgt["name"]
+            new_vals.append(v)
+        if not ok:
+            skipped += 1
+            continue
+        nr[field] = new_vals if field == "tags" else (new_vals[0] if new_vals else old)
+        applied += 1
+    changed = 0
+    for uid, nr in by_rec.items():
+        orig = _state.get("by_uuid", {}).get(uid) or {}
+        if any(orig.get(f) != nr.get(f) for f in HISTORY_FIELDS):
+            nr["updated_at"] = now_str()
+            append_record(nr)
+            changed += 1
+    return applied, changed, skipped
 
 
 EXPORT_HEADERS = ["日期", "账本", "类型", "大类", "小类", "金额", "利息", "账户", "账户2",
@@ -2702,7 +3153,8 @@ CSS = """
         --blue: #2563eb; --blue-dark: #1d4ed8; --primary: #f97316; --primary-dark: #ea580c;
         --grad: linear-gradient(135deg, #ff7a1a, #ff5722);
         --green: #15803d; --red: #b91c1c; --orange: #f97316;
-        --amber: #b45309; --radius: 20px; --shadow: 0 1px 2px rgba(16,24,40,.06), 0 2px 8px rgba(16,24,40,.05); }
+        --amber: #b45309; --shadow-glow: rgba(249,115,22,.35); --tab-active-bg: rgba(249,115,22,.10);
+        --radius: 20px; --shadow: 0 1px 2px rgba(16,24,40,.06), 0 2px 8px rgba(16,24,40,.05); }
 * { box-sizing: border-box; }
 body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
        margin: 0; padding: 0 16px 104px; color: var(--ink); background: var(--bg); font-size: 16px; line-height: 1.5; }
@@ -2781,7 +3233,8 @@ form.inline { display: inline; }
 input, select, textarea { font-size: 16px; padding: 11px 12px; margin: 4px 0; width: 100%;
        border: 1px solid #d1d5db; border-radius: 10px; background: #fff; color: var(--ink); }
 input:focus, select:focus, textarea:focus { outline: none; border-color: var(--primary);
-       box-shadow: 0 0 0 3px rgba(249,115,22,.15); }
+       box-shadow: 0 0 0 3px var(--tab-active-bg); }
+input[type="checkbox"] { accent-color: var(--primary); }
 label { display: block; margin-top: 12px; font-weight: 600; font-size: 14px; color: #374151; }
 button, .btn { background: var(--primary); color: #fff; border: none; padding: 11px 20px;
                font-size: 16px; border-radius: 10px; cursor: pointer; text-decoration: none;
@@ -2845,7 +3298,7 @@ a.small:hover { text-decoration: underline; }
 .cat-group-amt { text-align: right; font-weight: 600; }
 .cat-group-pc { margin-left: 8px; font-size: 12px; font-weight: 400; }
 .cat-group .cat-sub td { font-weight: 400; font-size: 14px; }
-.pill { display: inline-block; background: #fff1e6; color: var(--primary-dark); border-radius: 999px;
+.pill { display: inline-block; background: var(--tab-active-bg); color: var(--primary-dark); border-radius: 999px;
         padding: 2px 9px; font-size: 13px; font-weight: 600; }
 .tag-pill { display: inline-block; background: #f3f4f6; color: #4b5563; border-radius: 999px;
         padding: 1px 8px; font-size: 12px; font-weight: 500; margin-right: 4px; }
@@ -2857,11 +3310,12 @@ a.small:hover { text-decoration: underline; }
 .chip.on { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
 .acct-group { margin-top: 10px; }
 .acct-group-name { font-size: 13px; color: var(--muted); font-weight: 600; margin: 2px 0; }
-.cat-grp-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; margin-top: 10px; }
-.cat-grp-tab { padding: 7px 13px; border: 1px solid var(--primary); border-radius: 999px; background: var(--primary); font-size: 14px; font-weight: 600; color: #fff; cursor: pointer; }
-.cat-grp-tab.on { background: var(--primary-dark); border-color: var(--primary-dark); color: #fff; }
-.cat-grp-block { display: inline-flex; flex-direction: column; }
-.cat-grp-body.chips { margin-top: 6px; max-width: 100%; }
+.cat-top-grid { display: grid; gap: 6px; margin-top: 10px; }
+.cat-grp-tab { min-height: 36px; height: 36px; padding: 7px 2px; border: 1px solid var(--line); border-radius: 999px; background: var(--card, #fff); font-size: 13.5px; line-height: 1.2; color: var(--ink); cursor: pointer; text-align: center; white-space: nowrap; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+.cat-grp-tab.on { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
+.cat-sub-title { color: var(--muted); font-size: 13px; margin: 10px 0 2px; border-top: 1px solid var(--line); padding-top: 8px; }
+.cat-sub-box { min-height: 44px; align-content: flex-start; }
+.cat-sub-box .chip { min-height: 36px; height: 36px; padding: 7px 13px; font-size: 13.5px; line-height: 1.2; align-self: flex-start; }
 /* 可搜索下拉（商家、账户）：输入过滤，点选填入，也能自由输入新值 */
 .combo { position: relative; }
 .combo-list { position: absolute; left: 0; right: 0; top: 100%; z-index: 30; background: #fff;
@@ -2869,7 +3323,7 @@ a.small:hover { text-decoration: underline; }
        max-height: 248px; overflow-y: auto; display: none; margin-top: 4px; }
 .combo-item { padding: 11px 12px; font-size: 15px; cursor: pointer; border-bottom: 1px solid #f0f1f3; }
 .combo-item:last-child { border-bottom: none; }
-.combo-item:hover, .combo-item.sel { background: #fff1e6; }
+.combo-item:hover, .combo-item.sel { background: var(--tab-active-bg); }
 .combo-item .cnt { float: right; color: var(--muted); font-size: 12px; padding-top: 2px; }
 /* 账户页：分组卡片列表 */
 .acct-row { display: flex; gap: 12px; align-items: center; background: var(--card);
@@ -3003,13 +3457,12 @@ body{padding:0 14px 104px}
 .type-tabs{background:rgba(120,130,145,.13);border-radius:999px;padding:4px;gap:4px}
 .type-tab{flex:1;border-radius:999px;padding:8px 4px;font-size:15.5px;border-bottom:none!important;min-height:40px}
 .type-tab.on{background:var(--card);color:var(--primary-dark);font-weight:700;box-shadow:0 1px 5px rgba(16,24,40,.14)}
-#loanTabs{margin-top:8px}
-#loanTabs .type-tab{font-size:14px;min-height:36px;padding:6px 4px}
 #catPickBtn{min-height:46px;padding:9px 18px;font-size:15px;font-weight:700}
 .amount-field input{font-size:34px}
 .abadge{display:inline-flex;align-items:center;justify-content:center;width:21px;height:21px;flex:none;
   border-radius:50%;color:#fff;font-size:11.5px;font-weight:700;margin-right:7px;line-height:1}
 .chip.on .abadge{box-shadow:0 0 0 1.5px rgba(255,255,255,.85)}
+#ysChips .chip,#normalChips .chip{white-space:nowrap;flex:none}
 .set-row .abadge{width:32px;height:32px;font-size:15px;margin-right:2px}
 /* ===== 设置页菜单 ===== */
 .set-menu{padding:6px 16px}
@@ -3050,6 +3503,9 @@ button,.btn{border-radius:999px;padding:11px 22px;min-height:46px}
 .btn-ghost{background:var(--card);color:var(--primary-dark);border:1.5px solid var(--primary)}
 .btn-ghost:hover{background:var(--card);opacity:.85}
 .btn-sm{padding:7px 8px;min-height:36px;font-size:14px;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;line-height:1.2}
+/* 查看明细：大屏在编辑卡标题行右，手机移页面标题（账户管理）行右，避免标题折两行 */
+.detail-btn-mobile{display:none!important}
+@media (max-width:599px){.detail-btn-wide{display:none!important}.detail-btn-mobile{display:inline-flex!important}}
 .top-actions{display:flex;gap:8px;margin-bottom:12px}
 .top-actions .btn{flex:1}
 .btn-danger{background:var(--card);color:var(--red);border:1.5px solid var(--red)}
@@ -3127,20 +3583,42 @@ h2{font-size:16px;margin:18px 0 8px}
 .chart-card h3{display:flex!important;font-size:15.5px}
 .legend{display:flex;gap:16px;font-size:13px;color:var(--muted);margin:4px 0 8px}
 .legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px}
+.trend-head{display:flex;align-items:center;gap:10px}
+.trend-head h3{flex:1;margin:0}
+.trend-switch{display:flex;flex:none;background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:3px}
+.trend-switch a{text-decoration:none;color:var(--muted);font-size:13px;font-weight:650;border-radius:999px;
+  padding:5px 14px;min-height:30px;display:flex;align-items:center}
+.trend-switch a.on{background:var(--primary);color:#fff}
+.day-cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px}
+.day-cal .wd{text-align:center;color:var(--muted);font-size:12px;font-weight:650;padding:2px 0}
+.day-cal .cell{display:flex;flex-direction:column;gap:1px;min-height:52px;min-width:0;padding:4px 2px;border:1px solid var(--line);
+  border-radius:9px;text-decoration:none;color:var(--ink);background:var(--bg);font-variant-numeric:tabular-nums;overflow:hidden}
+.day-cal .cell .d{font-size:13px;font-weight:700;line-height:1.2}
+.day-cal .cell .amt{font-size:10px;letter-spacing:-.3px;line-height:1.25;white-space:nowrap}
+.day-cal .cell .inc{color:#d92d20;font-weight:650}
+.day-cal .cell .exp{color:var(--ink)}
+.day-cal .cell.zero{opacity:.45}
+.day-cal .cell.today{border-color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary)}
+.day-cal .blank{border:none;background:none}
+.day-total{margin-top:10px;padding-top:8px;border-top:1px solid var(--line);font-size:13.5px;
+  display:flex;gap:14px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+.day-total .inc{color:#d92d20;font-weight:650}
 .donut-wrap{display:flex;gap:18px;align-items:center;flex-wrap:wrap}
 .donut{width:150px;height:150px;border-radius:50%;flex:none;position:relative}
 .donut::after{content:"";position:absolute;inset:26px;border-radius:50%;background:var(--card)}
 .donut-c{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
   justify-content:center;z-index:1;font-size:12px;color:var(--muted)}
 .donut-c b{font-size:17px;color:var(--ink);font-variant-numeric:tabular-nums}
-.donut-legend{flex:1;min-width:170px;font-size:14px}
+.donut-legend{flex:1;min-width:0;font-size:14px}
+.donut-legend a{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media (max-width:599px){.donut{width:118px;height:118px}.donut-wrap{gap:12px;flex-wrap:nowrap}}
 .donut-legend div{display:flex;align-items:center;gap:8px;padding:4px 0}
 .donut-legend i{width:11px;height:11px;border-radius:3px;flex:none}
-.donut-legend .v{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:600}
-.donut-legend .pc{color:var(--muted);font-size:12.5px;width:52px;text-align:right}
+.donut-legend .v{margin-left:auto;flex:none;white-space:nowrap;font-variant-numeric:tabular-nums;font-weight:600}
+.donut-legend .pc{color:var(--muted);font-size:12.5px;width:52px;flex:none;white-space:nowrap;text-align:right}
 .hbar{margin:9px 0}
 .hbar .top{display:flex;align-items:center;gap:6px;font-size:14px}
-.hbar .top .v{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:600}
+.hbar .top .v{margin-left:auto;flex:none;white-space:nowrap;font-variant-numeric:tabular-nums;font-weight:600}
 .hbar .bar-wrap{height:9px}
 .month-nav{display:flex;align-items:center;justify-content:space-between;margin:10px 0 2px}
 .month-nav a{text-decoration:none;color:var(--primary-dark);font-weight:700;font-size:15px;
@@ -3194,6 +3672,7 @@ a:active,button:active,.chip:active,.cat-cell:active{transform:scale(.98)}
 .app-row .val{color:var(--muted);font-size:14px;flex:none;font-variant-numeric:tabular-nums}
 .app-row .chev{color:#b6bcc6;font-size:19px;flex:none;line-height:1}
 .app-row .cnt{color:var(--muted);font-size:13px;flex:none;font-variant-numeric:tabular-nums}
+.cnt-link{color:var(--primary)!important;text-decoration:underline;text-underline-offset:3px;cursor:pointer;padding:6px 2px;margin:-6px -2px}
 .subbar{display:flex;align-items:center;gap:6px;margin:2px 0 6px}
 .back-btn{display:inline-flex;align-items:center;gap:2px;text-decoration:none;color:var(--primary-dark);
   font-size:15.5px;font-weight:600;padding:8px 10px 8px 2px;min-height:40px}
@@ -3218,7 +3697,7 @@ html[data-theme="dark"] input.switch{background:#3a434f}
 .edit-card textarea{border-radius:12px;background:var(--bg);font-size:14.5px;line-height:1.65;margin:0}
 .savebar{position:sticky;bottom:calc(86px + env(safe-area-inset-bottom));z-index:6;margin-top:14px}
 .savebar button{width:100%;padding:14px;font-size:16.5px;border-radius:14px;
-  box-shadow:0 6px 18px rgba(249,115,22,.35)}
+  box-shadow:0 6px 18px var(--shadow-glow)}
 .danger-zone{margin-top:22px}
 .danger-zone .app-row{color:var(--red);font-weight:600;justify-content:center;text-align:center}
 .theme-swatch{width:34px;height:34px;border-radius:9px;flex:none}
@@ -3238,6 +3717,37 @@ button.app-row:hover{background:var(--card)}
 .stats-filter select{flex:1;min-width:0;width:auto;margin:0;font-size:15px}
 .stats-filter select[name="ledger"]{flex:1.1}
 .stats-filter button{flex:none;padding:10px 18px;min-height:44px}
+.year-row{display:flex;gap:8px;overflow-x:auto;padding:8px 2px 4px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.year-row::-webkit-scrollbar{display:none}
+.year-row a{flex:none;text-decoration:none;color:var(--ink);background:var(--card);border:1.5px solid var(--line);
+  border-radius:999px;padding:7px 16px;font-size:14.5px;font-weight:600;min-height:36px;display:flex;align-items:center}
+.year-row a.on{background:var(--primary);border-color:var(--primary);color:#fff}
+.period-nav{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:8px 0 2px;position:relative}
+.period-nav>a{text-decoration:none;color:var(--primary-dark);font-weight:700;font-size:14.5px;background:var(--card);
+  border:1px solid var(--line);border-radius:999px;padding:7px 14px;min-height:36px;display:flex;align-items:center}
+.period-mid{display:flex;align-items:center;gap:6px}
+.period-mid>a.period-extra{text-decoration:none;color:var(--primary-dark);font-weight:700;font-size:13.5px;
+  background:var(--card);border:1px solid var(--line);border-radius:999px;padding:7px 12px;min-height:36px;
+  display:flex;align-items:center;flex:none}
+@media (max-width:599px){
+.period-nav{gap:5px}
+.period-nav>a{padding:7px 10px;font-size:13.5px}
+.period-mid{gap:5px}
+.period-mid>a.period-extra{padding:7px 9px}
+details.month-pick>summary{padding:7px 14px}
+}
+details.month-pick{position:relative}
+details.month-pick>summary{list-style:none;cursor:pointer;font-size:16px;font-weight:750;background:var(--card);
+  border:1.5px solid var(--line);border-radius:999px;padding:7px 20px;min-height:36px;display:flex;align-items:center;gap:6px}
+details.month-pick>summary::-webkit-details-marker{display:none}
+.month-sheet{position:absolute;left:50%;transform:translateX(-50%);top:calc(100% + 8px);z-index:60;width:min(320px,86vw);
+  background:var(--card);border:1px solid var(--line);border-radius:18px;box-shadow:0 12px 36px rgba(0,0,0,.18);padding:14px}
+.month-sheet .ms-title{font-size:13px;color:var(--muted);margin:0 2px 10px;font-weight:650}
+.month-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.month-grid a{text-decoration:none;text-align:center;color:var(--ink);border:1.5px solid var(--line);border-radius:999px;
+  padding:8px 0;font-size:14px;font-weight:600;min-height:36px;display:flex;align-items:center;justify-content:center}
+.month-grid a.on{background:var(--primary);border-color:var(--primary);color:#fff}
+.month-grid a.all{grid-column:1/-1}
 .pend-card{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--line);
   border-radius:18px;padding:16px;margin:12px 0;box-shadow:var(--shadow);text-decoration:none;color:var(--ink)}
 .pend-card .ic{width:40px;height:40px;border-radius:12px;flex:none;display:flex;align-items:center;
@@ -3270,12 +3780,19 @@ details.acct-fold>summary .chev{margin-left:auto;color:var(--muted);transition:t
 details.acct-fold[open]>summary .chev{transform:rotate(180deg)}
 details.acct-fold .app-row{border-top:1px solid var(--line);border-bottom:none;border-radius:0}
 .trash-row .ops{display:flex;gap:8px;flex:none}
+.trash-row a.mid{text-decoration:none;color:var(--ink);display:block}
+.trash-detail-row{display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid var(--line)}
+.trash-detail-row .v{color:var(--muted);text-align:right;word-break:break-all}
 .trash-row .ops button{padding:8px 14px;min-height:38px;font-size:14px}
 .mig-form select{margin:4px 0 10px}
-.acct-edit-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.acct-edit-grid label{display:block;font-size:12.5px;color:var(--muted);margin-bottom:4px}
-.acct-edit-grid input,.acct-edit-grid select{width:100%;margin:0}
-.acct-switches{margin:12px 0 4px}
+.acct-edit-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px 10px;align-items:start}
+.acct-edit-grid>div{min-width:0}
+.acct-edit-grid label{display:block;font-size:12.5px;line-height:18px;height:18px;
+  color:var(--muted);margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.acct-edit-grid input,.acct-edit-grid select{width:100%;height:44px;min-height:44px;
+  margin:0;box-sizing:border-box}
+.acct-edit-grid .span2{grid-column:1/-1}
+.acct-switches{margin:14px 0 4px;border-bottom:1px solid var(--line)}
 .switch-row{display:flex;align-items:center;justify-content:space-between;padding:10px 2px;
   border-top:1px solid var(--line);font-size:15px;cursor:pointer}
 .btn-outline{background:var(--card);color:var(--primary-dark);border:1.5px solid var(--line)}
@@ -3326,8 +3843,8 @@ details.bill-fold{margin-top:12px}
 .ops a.icon-btn{width:32px;height:32px;display:inline-flex;align-items:center;justify-content:center;
   border-radius:8px;color:var(--muted);text-decoration:none;flex:none}
 .ops a.icon-btn svg{width:16px;height:16px;display:block}
-.ops a.icon-btn.edit{color:var(--muted);opacity:.38;transition:opacity .15s,color .15s}
-.ops a.icon-btn.edit:hover,.ops a.icon-btn.edit:focus-visible,.ops a.icon-btn.edit:active{color:var(--ink);opacity:.9}
+.ops a.icon-btn.edit,.ops a.icon-btn.copy{color:var(--muted);opacity:.38;transition:opacity .15s,color .15s}
+.ops a.icon-btn.edit:hover,.ops a.icon-btn.edit:focus-visible,.ops a.icon-btn.edit:active,.ops a.icon-btn.copy:hover,.ops a.icon-btn.copy:focus-visible,.ops a.icon-btn.copy:active{color:var(--ink);opacity:.9}
 .ops a.icon-btn:active{background:rgba(120,130,145,.16)}
 .ops a.icon-btn.del{color:var(--red)}
 td.ops-cell{white-space:nowrap;text-align:right}
@@ -3346,6 +3863,93 @@ td.ops-cell .ops{justify-content:flex-end}
 .acct-recs{background:var(--bg);padding:2px 10px 10px;border-top:1px solid var(--line)}
 .acct-recs .rec-card{margin:6px 0}
 @media (min-width:600px){.acct-recs{display:grid;grid-template-columns:1fr 1fr;column-gap:12px}}
+
+
+/* ===== 搜索页：筛选卡片 / 类别提示条 / 分页胶囊 ===== */
+.search-filter{background:var(--card);border:1px solid var(--line);border-radius:18px;
+  padding:14px 16px;margin:12px 0;box-shadow:var(--shadow)}
+.search-filter .row{margin:0}
+.search-filter label{font-size:12.5px;color:var(--muted);font-weight:600}
+.search-filter input,.search-filter select{border-radius:12px;background:var(--bg)}
+.search-actions{display:flex;gap:8px;align-items:flex-end}
+.search-actions button{flex:1}
+.search-actions a{flex:1;text-align:center;text-decoration:none}
+.cat-filter-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;
+  background:var(--card);border:1px solid var(--line);border-left:4px solid var(--primary);
+  border-radius:14px;padding:10px 14px;margin:12px 0;color:var(--muted);font-size:13.5px}
+.cat-filter-bar .cat-chip{background:var(--primary);color:#fff;border-radius:999px;
+  padding:3px 12px;font-weight:700;font-size:13px}
+.cat-filter-bar a{margin-left:auto;color:var(--primary-dark);font-weight:700;text-decoration:none;
+  border:1.5px solid var(--line);border-radius:999px;padding:5px 14px;background:var(--card)}
+.cat-filter-bar a:hover{border-color:var(--primary);color:var(--primary-dark)}
+.search-summary{background:var(--card);border:1px solid var(--line);border-radius:14px;
+  padding:10px 14px;margin:12px 0;color:var(--muted);font-size:13.5px}
+.cat-filter-bar .search-summary{flex:1 1 100%;border:0;border-top:1px solid var(--line);
+  border-radius:0;padding:10px 0 2px;margin:2px 0 0;background:transparent}
+.search-summary-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px 12px}
+.search-summary-grid .k{display:block;font-size:12px;color:var(--muted)}
+.search-summary-grid .v{display:block;font-size:16px;font-weight:800;color:var(--ink);
+  font-variant-numeric:tabular-nums;white-space:nowrap}
+.search-summary-grid .v.inc{color:var(--amt-inc)}
+.search-summary-grid .v.exp{color:var(--amt-exp)}
+.search-summary-note{margin-top:8px;font-size:12.5px;color:var(--muted);
+  font-variant-numeric:tabular-nums}
+.search-summary-note b{color:var(--amt-neu);font-weight:700}
+@media (max-width:599px){.search-summary-grid{grid-template-columns:repeat(2,1fr)}}
+/* 搜索筛选区分设备压缩：手机两列紧凑，平板两列限宽按钮，电脑一排 */
+@media (max-width:599px){
+  .search-filter{padding:10px 12px;margin:8px 0;border-radius:14px}
+  .search-filter .row{gap:6px 8px}
+  .search-filter .row>div{flex:1 1 calc(50% - 4px);min-width:0}
+  .search-filter label{margin:0 0 2px;font-size:12px;line-height:1.25}
+  .search-filter input,.search-filter select{min-height:38px;height:38px;
+    padding:6px 9px;margin:0;border-radius:10px}
+  .search-filter .search-actions{flex:1 1 100%;gap:8px}
+  .search-actions button,.search-actions a{min-height:38px;height:38px;
+    padding:7px 14px;font-size:15px;display:flex;align-items:center;justify-content:center}
+  .search-summary,.cat-filter-bar{padding:8px 10px;margin:8px 0}
+  .cat-filter-bar .search-summary{padding:8px 0 0}
+  .search-summary-grid{gap:6px 10px}
+  .search-summary-grid .v{font-size:15px}
+  .search-summary-note{margin-top:6px}
+}
+@media (min-width:600px) and (max-width:899px){
+  .search-filter{padding:12px 14px;margin:10px 0}
+  .search-filter .row{gap:8px 10px}
+  .search-filter .row>div{flex:1 1 calc(50% - 5px);min-width:0}
+  .search-filter label{margin:0 0 3px}
+  .search-filter input,.search-filter select{min-height:42px;height:42px;margin:0}
+  .search-filter .search-actions{flex:1 1 100%;justify-content:flex-end}
+  .search-actions button,.search-actions a{flex:0 1 160px;max-width:160px;
+    min-height:42px;height:42px;padding:8px 18px;
+    display:flex;align-items:center;justify-content:center}
+}
+@media (min-width:900px){
+  .search-filter{padding:12px 16px;margin:10px 0}
+  .search-filter .row{gap:8px 12px;flex-wrap:nowrap}
+  .search-filter .row>div{min-width:0}
+  .search-filter .row>div:nth-child(1){flex:2 1 0}
+  .search-filter .row>div:nth-child(2),
+  .search-filter .row>div:nth-child(3),
+  .search-filter .row>div:nth-child(4){flex:1 1 0}
+  .search-filter label{margin:0 0 3px}
+  .search-filter input,.search-filter select{min-height:40px;height:40px;margin:0}
+  .search-filter .search-actions{flex:0 0 auto;align-self:flex-end}
+  .search-actions button,.search-actions a{flex:0 0 112px;width:112px;max-width:112px;
+    min-height:40px;height:40px;padding:8px 14px;
+    display:flex;align-items:center;justify-content:center}
+}
+.search-pager{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:12px 0}
+.search-pager a{display:inline-flex;align-items:center;min-height:36px;padding:6px 16px;
+  border:1.5px solid var(--line);border-radius:999px;background:var(--card);
+  color:var(--primary-dark);font-weight:700;font-size:13.5px;text-decoration:none}
+.search-pager a:hover{border-color:var(--primary);background:var(--primary);color:#fff}
+.search-pager .pager-now{display:inline-flex;align-items:center;min-height:36px;padding:6px 14px;
+  border-radius:999px;background:var(--primary);color:#fff;font-weight:700;font-size:13.5px;
+  font-variant-numeric:tabular-nums}
+.search-pager .pager-meta{display:inline-flex;align-items:center;min-height:36px;padding:6px 14px;
+  border-radius:999px;background:var(--bg);color:var(--muted);font-size:13px;
+  font-variant-numeric:tabular-nums}
 
 /* ===== 金额配色（设置→外观配色切换，localStorage bk-amt） =====
    默认中国习惯 cn：收入红 / 支出黑 / 转账借贷蓝 / 退款青；
@@ -3393,6 +3997,17 @@ html[data-theme="dark"] .cc-status.paid{background:#12351f;color:#86efac}
 .bill-amt .main.neu{color:var(--amt-neu)}
 .pend-card .amt,.rb-row .amt{color:var(--amt-exp)}
 .bar.exp{background:var(--amt-exp)}.bar.inc{background:var(--amt-inc)}
+/* 触摸后 :hover 会粘住：胶囊未选中保持白底深字，选中统一主题底白字，避免深底深字看不见 */
+.chip:hover,.cat-cell:hover,.field-tab:hover{background:var(--card);color:var(--ink);border-color:var(--primary)}
+.chip.on,.cat-cell.on,.field-tab.on,#tagsChips .chip.on,#reimburseChips .chip.on{background:var(--primary);border-color:var(--primary);color:#fff;font-weight:600}
+.chip.on:hover,.cat-cell.on:hover,.field-tab.on:hover,#tagsChips .chip.on:hover,#reimburseChips .chip.on:hover{background:var(--primary);border-color:var(--primary);color:#fff}
+.field-tab[data-f="→"]:hover{background:none;border-color:transparent;color:var(--muted)}
+.hist-row{display:flex;gap:8px;align-items:flex-start;padding:9px 0;border-bottom:1px solid var(--line);font-size:13.5px}
+.hist-row:last-child{border-bottom:none}
+.hist-row .hm{flex:1;min-width:0;line-height:1.5;word-break:break-all}
+.hist-row .ht{color:var(--muted);font-size:12px}
+.hist-row .old{color:var(--muted);text-decoration:line-through}
+.hist-restore{flex:none;padding:4px 10px;min-height:30px;font-size:12.5px}
 
 """
 
@@ -3517,11 +4132,90 @@ def reimburse_status(r):
     return None
 
 
+def stats_excluded(r):
+    """统计口径（同挖财）：待报销/已报销支出和报销款收入不算收支。"""
+    if r.get("type") == "支出" and reimburse_status(r) in (1, 2):
+        return True
+    if r.get("type") == "收入" and (r.get("cat2") or "") == "报销款":
+        return True
+    return False
+
+
 def reimburse_label(r):
     """报销状态显示：待报销 / 已报销 / 报销（旧数据，状态未分）；不报销返回空。"""
     if r.get("reimburse") is True:
         return "报销"
     return {1: "待报销", 2: "已报销"}.get(reimburse_status(r), "")
+
+
+def hist_val(field, v):
+    if v in (None, "", []):
+        return "空"
+    if field in ("amount", "interest"):
+        try:
+            return "¥" + money(dec(v))
+        except Exception:
+            return str(v)
+    if field == "reimburse":
+        return {0: "非报销", 1: "待报销", 2: "已报销", True: "报销"}.get(v, str(v))
+    if field == "deleted":
+        return "已删除" if v else "未删除"
+    if field == "tags":
+        return " ".join(v) if isinstance(v, list) else str(v)
+    if field == "attachments":
+        return f"{len(v)} 个附件" if isinstance(v, list) else str(v)
+    if field in ("refund_of", "reimburse_of"):
+        return f"{len(v)} 笔关联" if isinstance(v, list) else "已关联"
+    if field == "ts":
+        return str(v)[:16]
+    return str(v)
+
+
+def hist_text(e):
+    if e.get("event") == "create":
+        return "创建这笔记录"
+    if e.get("event") == "delete":
+        return "删除这笔记录（进回收站）"
+    if e.get("event") == "restore":
+        return "从回收站恢复这笔记录"
+    f = e.get("field", "")
+    return (f"{HISTORY_LABELS.get(f, f)}："
+            f"{hist_val(f, e.get('old'))} → {hist_val(f, e.get('new'))}")
+
+
+def history_card(r, back):
+    """明细详情底部变更记录：倒序显示，每条可恢复此值。"""
+    entries = history_entries(r)
+    if not entries:
+        return ('<div class="card"><h3>变更记录</h3>'
+                '<p class="muted">旧记录暂无变更记录，从现在起的修改会自动记录。</p></div>')
+    rows = ""
+    for hid, e in reversed(entries):
+        btn = ""
+        if e.get("event") != "create":
+            btn = (f'<form method="post" action="/settings/history">'
+                   f'<input type="hidden" name="action" value="history_restore">'
+                   f'<input type="hidden" name="items" value="{esc(r["uuid"])}|{hid}">'
+                   f'<input type="hidden" name="back" value="{esc(back)}">'
+                   f'<button type="submit" class="btn-outline hist-restore">恢复此值</button></form>')
+        rows += (f'<div class="hist-row"><div class="hm">'
+                 f'<div class="ht">{esc(str(e.get("at") or "")[:16].replace("T", " "))}</div>'
+                 f'{esc(hist_text(e))}</div>{btn}</div>')
+    return f'<div class="card"><h3>变更记录（{len(entries)}）</h3>{rows}</div>'
+
+
+def reimburse_linked(recs, r, status=2):
+    """报销款收入关联的、当前报销状态为 status 的原支出。
+
+    登记报销款时收入记录存 reimburse_of=[原支出 uuid...]；旧报销收入
+    没有这个字段，无法可靠匹配，返回空（删除/恢复时不提示）。"""
+    ids = r.get("reimburse_of") if r.get("type") == "收入" else None
+    if not isinstance(ids, list) or not ids:
+        return []
+    by_uuid = {x["uuid"]: x for x in recs}
+    return [by_uuid[i] for i in ids
+            if i in by_uuid and by_uuid[i]["type"] == "支出"
+            and reimburse_status(by_uuid[i]) == status]
 
 
 def is_refund(r):
@@ -3549,6 +4243,10 @@ def exp_amount(r):
 _ICON_EDIT = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
               'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
               '<path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>')
+_ICON_COPY = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
+              'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+              '<rect x="9" y="9" width="12" height="12" rx="2"/>'
+              '<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>')
 _ICON_DEL = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
              'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
              '<path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/>'
@@ -3563,7 +4261,7 @@ _ICON_RB = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-w
 
 
 def rec_ops(r, show_rb=True):
-    """记录卡右上角小图标：只留改（有报销状态时报销+改并排），删除只在详情页底部，避免列表误触。"""
+    """记录卡右上角小图标：复制+改（有报销状态时报销在最左），删除只在详情页底部，避免列表误触。"""
     uuid = r["uuid"]
     rb_btn = ""
     if show_rb and reimburse_label(r):
@@ -3571,6 +4269,8 @@ def rec_ops(r, show_rb=True):
         rb_btn = (f'<a class="icon-btn rb" href="{href}" title="报销处理" aria-label="报销" '
                   f'onclick="event.stopPropagation()">{_ICON_RB}</a>')
     return (f'<span class="ops">{rb_btn}'
+            f'<a class="icon-btn copy" href="/edit?id={uuid}&copy=1" title="复制" aria-label="复制" '
+            f'onclick="event.stopPropagation()">{_ICON_COPY}</a>'
             f'<a class="icon-btn edit" href="/edit?id={uuid}" title="改" aria-label="改" '
             f'onclick="event.stopPropagation()">{_ICON_EDIT}</a></span>')
 
@@ -3863,6 +4563,16 @@ class Handler(BaseHTTPRequestHandler):
             self._accounts(recs, get)
         elif u.path == "/account":
             self._account_detail(recs, get)
+        elif u.path == "/settings/confirm":
+            _pend = pending_confirm(get("cid", ""))
+            if not _pend or _pend["done"]:
+                # 已执行完（删除后按返回落到这里）或已失效：回来源列表，不重提 POST
+                self._redirect((_pend or {}).get("back") or "/settings/trash")
+            else:
+                _form = _pend["form"]
+                self._confirm_action_page(
+                    urlparse(_pend["path"]), _form,
+                    lambda k, d="": _form.get(k, [d])[0], recs, cid=get("cid", ""))
         elif u.path == "/settings/spaces/export":
             self._space_export(get)
         elif u.path == "/settings" or u.path.startswith("/settings/"):
@@ -4220,12 +4930,44 @@ class Handler(BaseHTTPRequestHandler):
         # ---- 统计 ----
     def _stats(self, recs, get):
         ledger = get("ledger", default_ledger())
-        ym = get("ym", "")
         _cat1_filter = get("cat1", "")
         _cat2_filter = get("cat2", "")
         lrecs = recs if ledger == ALL_LEDGERS else [r for r in recs if r["ledger"] == ledger]
-        if not ym:
-            ym = months_of(lrecs)[0] if lrecs else ""
+        # 统计不算报销：剔除待报销/已报销支出与报销款收入（待报销卡单独算，见下）
+        _pend_all = [r for r in lrecs if r["type"] == "支出" and reimburse_status(r) == 1]
+        lrecs = [r for r in lrecs if not stats_excluded(r)]
+        # 周期：y=年份，m=1-12 或 all（全年）；兼容旧链接 ym=YYYY-MM。
+        # 默认当年当月。年份行列有数据的年份（并含当年），月份点开弹全年+1-12月。
+        _now = datetime.now()
+        _ym_old = get("ym", "")
+        is_all_years = str(get("y", "")).lower() in ("all", "0")
+        try:
+            year = int(get("y", "") or (_ym_old[:4] if len(_ym_old) >= 4 else _now.year))
+        except ValueError:
+            year = _now.year
+        _m_raw = get("m", "") or (_ym_old[5:7] if len(_ym_old) >= 7 else str(_now.month))
+        is_year = is_all_years or str(_m_raw).lower() in ("all", "0", "year")
+        try:
+            month = int(_m_raw)
+            if not 1 <= month <= 12:
+                raise ValueError
+        except (TypeError, ValueError):
+            month = _now.month
+            is_year = is_all_years or str(_m_raw).lower() in ("all", "0", "year")
+        month_param = "all" if is_year else str(month)
+        y_param = "all" if is_all_years else str(year)
+        # 趋势：全年模式固定12月柱、不显示切换；月份模式才显示月/周/天切换，
+        # 月=该月全月逐日双柱，周=按周双柱，天=日历方块。月份模式默认周。
+        _trend_raw = get("trend", "")
+        trend_mode = "month" if is_year else (
+            _trend_raw if _trend_raw in ("month", "week", "day") else "week")
+        ym = f"{year}-{month:02d}"
+        period = "" if is_all_years else (str(year) if is_year else ym)
+        period_label = "全部年份" if is_all_years else (f"{year}年" if is_year else ym)
+        period_word = "全部" if is_all_years else ("本年" if is_year else "本月")
+        _years = sorted({int(r["ts"][:4]) for r in lrecs
+                         if r.get("ts") and len(r["ts"]) >= 4 and r["ts"][:4].isdigit()}
+                        | {_now.year, year}, reverse=True)
         by_month = {}
         for r in lrecs:
             if not r.get("ts") or len(r["ts"]) < 7:
@@ -4241,7 +4983,7 @@ class Handler(BaseHTTPRequestHandler):
         _sorted_c1 = []
         cat_rows_html = ""
         for r in lrecs:
-            if r["ts"].startswith(ym) and r["type"] == "支出":
+            if r["ts"].startswith(period) and r["type"] == "支出":
                 if _cat1_filter and r.get("cat1") != _cat1_filter:
                     continue
                 if _cat2_filter and r.get("cat2") != _cat2_filter:
@@ -4272,11 +5014,11 @@ class Handler(BaseHTTPRequestHandler):
                 f'<tr class="cat-row cat-sub"><td style="padding-left:28px;border:none">'
                 f'<div style="display:flex;align-items:center;gap:8px">'
                 f'<span style="width:8px;height:8px;border-radius:50%;background:{_dot(_c1 + _c2)}"></span>'
-                f'<a href="/stats?ledger={quote(ledger)}&ym={ym}&cat1={quote(_c1)}&cat2={quote(_c2)}#catViewList" '
+                f'<a href="/stats?ledger={quote(ledger)}&y={y_param}&m={month_param}&cat1={quote(_c1)}&cat2={quote(_c2)}#catViewList" '
                 f'style="text-decoration:none;color:inherit;flex:1">{esc(_c2)}</a>'
                 f'<div class="bar-wrap" style="flex:1"><div class="bar exp" '
                 f'style="width:{(v / _max_sub * 100) if _max_sub else 0:.1f}%"></div></div></div></td>'
-                f'<td class="num" style="border:none"><a href="/stats?ledger={quote(ledger)}&ym={ym}&cat1={quote(_c1)}&cat2={quote(_c2)}#catViewList" '
+                f'<td class="num" style="border:none"><a href="/stats?ledger={quote(ledger)}&y={y_param}&m={month_param}&cat1={quote(_c1)}&cat2={quote(_c2)}#catViewList" '
                 f'style="text-decoration:none;color:inherit">¥{money(v)}</a>'
                 f'<br><span class="muted">{(v / _tot * 100) if _tot else 0:.1f}%</span></td></tr>'
                 for _c2, v in sorted(_cat1_sub[_c1].items(), key=lambda kv: -kv[1]))
@@ -4284,7 +5026,7 @@ class Handler(BaseHTTPRequestHandler):
                 f'<details class="cat-group"{_open}>'
                 f'<summary class="cat-group-summary">'
                 f'<span><span class="cat-dot" style="background:{_dot(_c1)}"></span>'
-                f'<a href="/stats?ledger={quote(ledger)}&ym={ym}&cat1={quote(_c1)}#catViewList" '
+                f'<a href="/stats?ledger={quote(ledger)}&y={y_param}&m={month_param}&cat1={quote(_c1)}#catViewList" '
                 f'style="text-decoration:none;color:inherit">{esc(_c1)}</a></span>'
                 f'<span class="cat-group-amt">¥{money(_tot)}'
                 f'<span class="muted cat-group-pc">{_pc1:.1f}%</span></span>'
@@ -4297,7 +5039,7 @@ class Handler(BaseHTTPRequestHandler):
         # 标签支出（本月，按“标签”维度；一条记录有多个标签时全额各算一次）
         tags = {}
         for r in lrecs:
-            if r["ts"].startswith(ym) and r["type"] == "支出":
+            if r["ts"].startswith(period) and r["type"] == "支出":
                 for t in (r.get("tags") or []):
                     tags[t] = tags.get(t, ZERO) + exp_amount(r)
         tag_total = sum(tags.values()) or ONE
@@ -4310,7 +5052,7 @@ class Handler(BaseHTTPRequestHandler):
         # 商家支出（本月前 10，按“商家”维度）
         merchs = {}
         for r in lrecs:
-            if r["ts"].startswith(ym) and r["type"] == "支出" and (r.get("merchant") or ""):
+            if r["ts"].startswith(period) and r["type"] == "支出" and (r.get("merchant") or ""):
                 merchs[r["merchant"]] = merchs.get(r["merchant"], ZERO) + exp_amount(r)
         merch_total = sum(merchs.values()) or ONE
         merch_max = max(merchs.values()) if merchs else ZERO
@@ -4326,15 +5068,23 @@ class Handler(BaseHTTPRequestHandler):
             f'<div class="col"><div class="bar" style="height:{v[0] / tmax * 100:.1f}%"></div>'
             f'<div class="lbl">{m[5:7]}月</div></div>' for m, v in months12) + "</div>")
         # 当月摘要卡 + 月卡（本月支出大卡：橙色渐变 + 大字金额）
-        m_exp, m_inc = by_month.get(ym, [ZERO, ZERO])
-        m_refund = sum(dec(r["amount"]) for r in lrecs if r["ts"].startswith(ym) and is_refund(r))
+        if is_year:
+            _yv = [v for k, v in by_month.items() if is_all_years or k.startswith(str(year))]
+            m_exp = sum((v[0] for v in _yv), ZERO)
+            m_inc = sum((v[1] for v in _yv), ZERO)
+        else:
+            m_exp, m_inc = by_month.get(ym, [ZERO, ZERO])
+        m_refund = sum(dec(r["amount"]) for r in lrecs if r["ts"].startswith(period) and is_refund(r))
         refund_note = f"（含退款 ¥{money(m_refund)}）" if m_refund else ""
+        _pend_amt = sum(dec(r["amount"]) for r in _pend_all if r["ts"].startswith(period))
+        if _pend_amt:
+            refund_note += f"（支出不含待报销 ¥{money(_pend_amt)}）"
         month_card = (
-            f'<div class="hero"><div class="k">{ym} · {esc(ledger_label(ledger))} 本月支出</div>'
+            f'<div class="hero"><div class="k">{period_label} · {esc(ledger_label(ledger))} {period_word}支出</div>'
             f'<div class="big">¥{money(m_exp)}</div>'
-            f'<div class="sub">本月收入 <b>¥{money(m_inc)}</b>　结余 <b>¥{money(m_inc - m_exp)}</b>{refund_note}</div></div>'
+            f'<div class="sub">{period_word}收入 <b>¥{money(m_inc)}</b>　结余 <b>¥{money(m_inc - m_exp)}</b>{refund_note}</div></div>'
         )
-        pend = [r for r in lrecs if r["type"] == "支出" and reimburse_status(r) == 1]
+        pend = _pend_all
         pend_total = sum(dec(r["amount"]) for r in pend)
         pend_line = (f'<a class="pend-card" href="/reimburse"><span class="ic">报</span>'
                      f'<span class="mid"><span class="nm">待报销</span>'
@@ -4347,31 +5097,127 @@ class Handler(BaseHTTPRequestHandler):
 
         # ---- 图表：近12月收支柱状 / 支出分类环图 / 收入构成 / 账户余额分布 ----
         _pal = ["#f97316", "#14b8a6", "#3b82f6", "#a855f7", "#ec4899", "#eab308", "#22c55e", "#64748b"]
-        _m12 = sorted(by_month.items())[-12:]
-        _tmax = max([max(v) for _, v in _m12], default=ZERO) or ONE
+        # 当月逐日数据（周/天图用；全年模式下 month 为当月）
+        _by_day = {}
+        _ndays = calendar.monthrange(year, month)[1]
+        for r in lrecs:
+            if r["ts"].startswith(ym) and len(r["ts"]) >= 10 and r["ts"][8:10].isdigit():
+                _d = int(r["ts"][8:10])
+                if 1 <= _d <= _ndays:
+                    _e = _by_day.setdefault(_d, [ZERO, ZERO])
+                    if r["type"] == "支出":
+                        _e[0] += exp_amount(r)
+                    elif r["type"] == "收入":
+                        _e[1] += dec(r["amount"])
+        if is_all_years:
+            # 全部年份：逐年双柱
+            _m12 = []
+            for _yy in sorted(_years):
+                _yv2 = [v for k, v in by_month.items() if k.startswith(str(_yy))]
+                _m12.append((f"{_yy}年",
+                             [sum((v[0] for v in _yv2), ZERO), sum((v[1] for v in _yv2), ZERO)],
+                             str(_yy)))
+            _trend_title = "历年收支趋势"
+        elif trend_mode == "month" and is_year:
+            # 全年：12 个月柱
+            _m12 = [(f"{year}-{_i:02d}", by_month.get(f"{year}-{_i:02d}", [ZERO, ZERO]), f"{_i}月")
+                    for _i in range(1, 13)]
+            _trend_title = f"{year}年各月收支趋势"
+        elif trend_mode == "month":
+            # 月图（月份模式）：该月全月逐日双细柱，日期隔5标
+            _m12 = [(f"{ym}-{_d:02d}", _by_day.get(_d, [ZERO, ZERO]),
+                     str(_d) if _d == 1 or _d % 5 == 0 or _d == _ndays else "")
+                    for _d in range(1, _ndays + 1)]
+            _trend_title = f"{ym} 收支趋势"
+        else:
+            # 周图：当月按周双柱（1-7/8-14/15-21/22-28/29-月末）；天图走日历方块
+            _m12 = []
+            for _w, _start in enumerate(range(1, _ndays + 1, 7), 1):
+                _end = min(_start + 6, _ndays)
+                _wv = [sum((_by_day.get(_d, [ZERO, ZERO])[_j] for _d in range(_start, _end + 1)), ZERO)
+                       for _j in range(2)]
+                _m12.append((f"{ym} 第{_w}周（{_start}-{_end}日）", _wv, f"第{_w}周"))
+            _trend_title = f"{ym} 收支趋势"
+        _tmax = max([max(v) for _, v, _ in _m12], default=ZERO) or ONE
         _W, _H, _base = 720, 230, 196
         _step = _W / max(len(_m12), 1)
         _bars = ""
-        for _i, (_m, _v) in enumerate(_m12):
-            _x = _i * _step + _step * 0.16
-            _bw = _step * 0.3
+        for _i, (_m, _v, _tick) in enumerate(_m12):
+            if len(_m12) <= 12:
+                _x = _i * _step + _step * 0.16
+                _bw = _step * 0.3
+                _gap = 2
+                _rx = 3
+            else:
+                _bw = max(_step * 0.32, 2.5)
+                _gap = 1.5
+                _x = _i * _step + (_step - _bw * 2 - _gap) / 2
+                _rx = 1.5
             for _j, _val in enumerate(_v):
                 _h = max(_val, 0) / _tmax * 158
+                if _h > 0:
+                    _h = max(_h, 2)
                 _col = "var(--primary)" if _j == 0 else "#22c55e"
-                _bars += (f'<rect x="{_x + _j * (_bw + 2):.1f}" y="{_base - _h:.1f}" width="{_bw:.1f}" '
-                          f'height="{_h:.1f}" rx="3" fill="{_col}"><title>{_m} '
+                _bars += (f'<rect x="{_x + _j * (_bw + _gap):.1f}" y="{_base - _h:.1f}" width="{_bw:.1f}" '
+                          f'height="{_h:.1f}" rx="{_rx}" fill="{_col}"><title>{_m} '
                           f'{"支出" if _j == 0 else "收入"} ¥{money(_val)}</title></rect>')
-            _bars += (f'<text x="{_x + _bw:.1f}" y="{_base + 20}" font-size="13" text-anchor="middle" '
-                      f'fill="var(--muted)">{int(_m[5:7])}月</text>')
-        trend_svg = (f'<div class="chart-card"><h3>近 12 个月收支趋势</h3>'
-                     f'<div class="legend"><span><i style="background:var(--primary)"></i>支出</span>'
-                     f'<span><i style="background:#22c55e"></i>收入</span></div>'
-                     f'<svg viewBox="0 0 {_W} {_H}" style="width:100%;height:auto" role="img">{_bars}'
-                     f'<line x1="0" y1="{_base}" x2="{_W}" y2="{_base}" stroke="var(--line)"/></svg></div>'
-                     if _m12 else '<div class="chart-card"><h3>近 12 个月收支趋势</h3><div class="empty">还没有数据</div></div>')
+            if _tick:
+                _bars += (f'<text x="{_x + _bw + _gap / 2:.1f}" y="{_base + 20}" '
+                          f'font-size="13" text-anchor="middle" '
+                          f'fill="var(--muted)">{_tick}</text>')
+        _base_url = f"/stats?ledger={quote(ledger)}&y={y_param}&m={month_param}"
+        _trend_switch = "" if is_year else (
+            '<div class="trend-switch">'
+            + "".join(
+                f'<a href="{_base_url}&trend={_tm}"{" class=\"on\"" if trend_mode == _tm else ""}>{_tl}</a>'
+                for _tm, _tl in (("month", "月"), ("week", "周"), ("day", "天")))
+            + '</div>')
+        _trend_head = f'<div class="trend-head"><h3>{_trend_title}</h3>{_trend_switch}</div>'
+        if trend_mode == "day":
+            # 挖财式日历方块：周一到周日，日期 + 收入红/支出金额，点某天看当天明细
+            _cells = "".join(f'<div class="wd">{_w}</div>' for _w in "一二三四五六日")
+            _cells += '<div class="cell blank"></div>' * calendar.monthrange(year, month)[0]
+            _tot_e = _tot_i = ZERO
+            for _d in range(1, _ndays + 1):
+                _e, _i = _by_day.get(_d, [ZERO, ZERO])
+                _tot_e += _e
+                _tot_i += _i
+                _date = f"{ym}-{_d:02d}"
+                _cls = "cell" + ("" if (_e or _i) else " zero") + \
+                    (" today" if _date == _now.strftime("%Y-%m-%d") else "")
+                def _compact(_v):
+                    _a = abs(_v)
+                    if _a >= 100000:
+                        return f"{_a / 10000:.0f}万"
+                    if _a >= 10000:
+                        return f"{_a / 10000:.1f}".rstrip("0").rstrip(".") + "万"
+                    if _a >= 1000:
+                        return f"{_a:.0f}"
+                    _t = money(_a)
+                    return _t[:-3] if _t.endswith(".00") else _t
+                _amts = (f'<span class="amt inc" title="收入 ¥{money(_i)}">+{_compact(_i)}</span>' if _i else "") + \
+                    (f'<span class="amt exp" title="支出 ¥{money(_e)}">-{_compact(_e)}</span>' if _e else "")
+                _cells += (
+                    f'<a class="{_cls}" href="/search?ledger={quote(ledger)}'
+                    f'&start={_date}&end={_date}">'
+                    f'<span class="d">{_d}</span>{_amts}</a>')
+            trend_svg = (
+                f'<div class="chart-card">{_trend_head}'
+                f'<div class="day-cal">{_cells}</div>'
+                f'<div class="day-total"><span>合计</span>'
+                f'<span class="inc">收入 ¥{money(_tot_i)}</span>'
+                f'<span>支出 ¥{money(_tot_e)}</span>'
+                f'<span>结余 ¥{money(_tot_i - _tot_e)}</span></div></div>')
+        else:
+            trend_svg = (f'<div class="chart-card">{_trend_head}'
+                         f'<div class="legend"><span><i style="background:var(--primary)"></i>支出</span>'
+                         f'<span><i style="background:#22c55e"></i>收入</span></div>'
+                         f'<svg viewBox="0 0 {_W} {_H}" style="width:100%;height:auto" role="img">{_bars}'
+                         f'<line x1="0" y1="{_base}" x2="{_W}" y2="{_base}" stroke="var(--line)"/></svg></div>'
+                         if _m12 else f'<div class="chart-card">{_trend_head}<div class="empty">还没有数据</div></div>')
         _cat1 = {}
         for r in lrecs:
-            if r["ts"].startswith(ym) and r["type"] == "支出":
+            if r["ts"].startswith(period) and r["type"] == "支出":
                 _k = r.get("cat1") or "未分类"
                 _cat1[_k] = _cat1.get(_k, ZERO) + exp_amount(r)
         _cat1 = {k: v for k, v in _cat1.items() if v > 0}
@@ -4388,7 +5234,7 @@ class Handler(BaseHTTPRequestHandler):
                 _leg += (f'<div><i style="background:{_pal[_i % len(_pal)]}"></i>{esc(_k)}'
                          f'<span class="v">¥{money(_v)}</span><span class="pc">{_pc:.1f}%</span></div>')
             donut = (f'<div class="chart-card"><h3>'
-                     f'<span>{ym} 支出分类占比</span>'
+                     f'<span>{period_label} 支出分类占比</span>'
                      f'<button type="button" id="catViewToggle" class="btn btn-ghost btn-sm" style="margin-left:8px;padding:3px 10px;font-size:12px;min-height:26px">显示大类</button>'
                      f'</h3><div class="donut-wrap">'
                      f'<div class="donut" style="background:conic-gradient({",".join(_segs)})">'
@@ -4396,10 +5242,10 @@ class Handler(BaseHTTPRequestHandler):
                      f'<div class="donut-legend">{_leg}</div></div>'
                      f'<div id="catViewBars" class="cat-view-bars"></div></div>')
         else:
-            donut = f'<div class="chart-card"><h3>{ym} 支出分类占比</h3><div class="empty">本月没有支出记录</div></div>'
+            donut = f'<div class="chart-card"><h3>{period_label} 支出分类占比</h3><div class="empty">{period_word}没有支出记录</div></div>'
         _inc = {}
         for r in lrecs:
-            if r["ts"].startswith(ym) and r["type"] == "收入":
+            if r["ts"].startswith(period) and r["type"] == "收入":
                 _k = r.get("cat2") or "未分类"
                 _inc[_k] = _inc.get(_k, ZERO) + dec(r["amount"])
         _itot = sum(_inc.values())
@@ -4410,9 +5256,9 @@ class Handler(BaseHTTPRequestHandler):
                 f'<span class="v">¥{money(v)}</span><span class="muted">{v / _itot * 100:.1f}%</span></div>'
                 f'<div class="bar-wrap"><div class="bar inc" style="width:{v / _imax * 100:.1f}%"></div></div></div>'
                 for k, v in sorted(_inc.items(), key=lambda kv: -kv[1]))
-            inc_chart = f'<div class="chart-card"><h3>{ym} 收入构成</h3>{_rows}</div>'
+            inc_chart = f'<div class="chart-card"><h3>{period_label} 收入构成</h3>{_rows}</div>'
         else:
-            inc_chart = f'<div class="chart-card"><h3>{ym} 收入构成</h3><div class="empty">本月没有收入记录</div></div>'
+            inc_chart = f'<div class="chart-card"><h3>{period_label} 收入构成</h3><div class="empty">{period_word}没有收入记录</div></div>'
         # 账户余额分布（口径同账户页；用全量 recs，不按账本筛选，否则余额会偏小）
         _bal = {}
         for r in recs:
@@ -4453,40 +5299,70 @@ class Handler(BaseHTTPRequestHandler):
             bal_chart = f'<div class="chart-card"><h3>{_title}</h3>{_rows}</div>'
         else:
             bal_chart = '<div class="chart-card"><h3>账户余额分布</h3><div class="empty">没有正余额账户</div></div>'
-        try:
-            _y, _mo = int(ym[:4]), int(ym[5:7])
-            _prev = f"{_y - (_mo == 1)}-{(_mo - 2) % 12 + 1:02d}"
-            _next = f"{_y + (_mo == 12)}-{_mo % 12 + 1:02d}"
-        except (ValueError, IndexError):
-            _prev = _next = ym
-        month_nav = (f'<div class="month-nav"><a href="/stats?ledger={quote(ledger)}&ym={_prev}">‹ 上月</a>'
-                     f'<b>{ym}</b><a href="/stats?ledger={quote(ledger)}&ym={_next}">下月 ›</a></div>')
-        body = (f'<form method="get" action="/stats">'
-                f'<input type="hidden" name="ledger" value="{esc(ledger)}">'
-                f'<div class="stats-filter">'
-                f'<select name="ym" aria-label="月份（分类统计）">{month_options(lrecs, ym)}</select>'
-                f'<button type="submit">查看</button></div></form>'
+        def _stats_url(_y2, _m2):
+            _u = f"/stats?ledger={quote(ledger)}&y={_y2}&m={_m2}"
+            # 同模式翻页保留当前图；全年<->月份切换不带 trend，回到该模式默认图
+            return _u + f"&trend={trend_mode}" if (str(_m2) == "all") == is_year else _u
+        if is_year:
+            _prev_url, _next_url = _stats_url(year - 1, "all"), _stats_url(year + 1, "all")
+            _prev_lbl, _next_lbl = "‹ 上一年", "下一年 ›"
+            _pick_lbl = "全年"
+        else:
+            _py, _pm = (year - 1, 12) if month == 1 else (year, month - 1)
+            _ny, _nm = (year + 1, 1) if month == 12 else (year, month + 1)
+            _prev_url, _next_url = _stats_url(_py, _pm), _stats_url(_ny, _nm)
+            _prev_lbl, _next_lbl = "‹ 上一月", "下一月 ›"
+            _pick_lbl = f"{month}月"
+        _year_row = ('<div class="year-row">'
+                     f'<a href="{_stats_url("all", "all")}"'
+                     f'{" class=\"on\"" if is_all_years else ""}>全部</a>'
+                     + "".join(
+                         f'<a href="{_stats_url(_yy, month_param)}"'
+                         f'{" class=\"on\"" if (not is_all_years and _yy == year) else ""}>{_yy}年</a>'
+                         for _yy in _years) + "</div>")
+        _month_grid = (f'<a class="all{" on" if is_year else ""}" href="{_stats_url(year, "all")}">全年</a>'
+                       + "".join(
+                           f'<a href="{_stats_url(year, _i)}"'
+                           f'{" class=\"on\"" if (not is_year and _i == month) else ""}>{_i}月</a>'
+                           for _i in range(1, 13)))
+        # 月份模式：月份前「全年」、后「当前」（非当前月才显示）；全年模式不显示全年
+        _mid_extra_l = _mid_extra_r = ""
+        if not is_year:
+            _mid_extra_l = f'<a class="period-extra" href="{_stats_url(year, "all")}">全年</a>'
+            if not (year == _now.year and month == _now.month):
+                _mid_extra_r = (f'<a class="period-extra" '
+                                f'href="{_stats_url(_now.year, _now.month)}">当前</a>')
+        month_nav = _year_row if is_all_years else (
+            _year_row
+            + f'<div class="period-nav"><a href="{_prev_url}">{_prev_lbl}</a>'
+            + '<div class="period-mid">' + _mid_extra_l
+            + f'<details class="month-pick"><summary>{_pick_lbl} ▾</summary>'
+            + f'<div class="month-sheet"><div class="ms-title">{year}年 · 选择月份</div>'
+            + f'<div class="month-grid">{_month_grid}</div></div></details>'
+            + _mid_extra_r + '</div>'
+            + f'<a href="{_next_url}">{_next_lbl}</a></div>')
+        body = (""
                 + month_nav + month_card + pend_line + trend_svg + '<div class="chart-grid">' + donut + inc_chart + '</div>' + bal_chart +
-                f'<h2 style="display:flex;align-items:center;gap:8px">{ym} 支出分类 <span class="pill">{len(_sorted_c1)} 大类</span>'
+                f'<h2 style="display:flex;align-items:center;gap:8px">{period_label} 支出分类 <span class="pill">{len(_sorted_c1)} 大类</span>'
                 f'<button type="button" id="catViewListToggle" class="btn btn-ghost btn-sm" style="margin-left:auto;padding:3px 10px;font-size:12px;min-height:26px">显示大类</button></h2>'
-                f'<div id="catViewList">{cat_rows_html or '<p class="muted">本月没有支出记录</p>'}</div>'
+                f'<div id="catViewList">{cat_rows_html or f'<p class="muted">{period_word}没有支出记录</p>'}</div>'
                 + (
                     f'<details class="cat-group"><summary class="cat-group-summary">'
-                    f'<span><span class="cat-dot" style="background:#eab308"></span>{ym} 标签支出 '
+                    f'<span><span class="cat-dot" style="background:#eab308"></span>{period_label} 标签支出 '
                     f'<span class="muted">（{len(tags)} 个标签）</span></span>'
                     f'<span class="cat-group-amt">¥{money(sum(tags.values())) or ZERO}<span class="muted cat-group-pc">'
                     f'{(sum(tags.values()) / cat_total * 100) if cat_total else 0:.1f}%</span></span></summary>'
                     + (f'<table><tr><th>标签</th><th class="num">金额</th></tr>{trows or ""}</table>'
-                       if tags else f'<p class="muted" style="padding:10px 14px">本月支出没有带标签的记录</p>')
+                       if tags else f'<p class="muted" style="padding:10px 14px">{period_word}支出没有带标签的记录</p>')
                     + '</details>' if tags else '')
                 + (
                     f'<details class="cat-group"><summary class="cat-group-summary">'
-                    f'<span><span class="cat-dot" style="background:#a855f7"></span>{ym} 商家支出 '
+                    f'<span><span class="cat-dot" style="background:#a855f7"></span>{period_label} 商家支出 '
                     f'<span class="muted">（前 10）</span></span>'
                     f'<span class="cat-group-amt">¥{money(sum(merchs.values())) or ZERO}<span class="muted cat-group-pc">'
                     f'{(sum(merchs.values()) / cat_total * 100) if cat_total else 0:.1f}%</span></span></summary>'
                     + (f'<table><tr><th>商家</th><th class="num">金额</th></tr>{mchrows or ""}</table>'
-                       if merchs else f'<p class="muted" style="padding:10px 14px">本月支出没有商家信息</p>')
+                       if merchs else f'<p class="muted" style="padding:10px 14px">{period_word}支出没有商家信息</p>')
                     + '</details>' if merchs else ''))
         # 统计页：支出分类 donut 切换大类/小类
         cat_toggle_js = ""
@@ -4495,16 +5371,19 @@ class Handler(BaseHTTPRequestHandler):
             _cat1_items = sorted(_cat1.items(), key=lambda kv: -kv[1])
             _cat1_items7 = _cat1_items[:7] if len(_cat1_items) > 7 else _cat1_items
             _cat1_other = sum(v for _, v in _cat1_items[7:]) if len(_cat1_items) > 7 else ZERO
-            _cat1_js = _cat1_items7 + ([("其他", _cat1_other)] if _cat1_other > 0 else [])
+            _cat1_js = [(k, fnum(v)) for k, v in _cat1_items7] + \
+                ([("其他", fnum(_cat1_other))] if _cat1_other > 0 else [])
             # 完整小类数据（按 cat1 分组）
             _cat2_by_cat1 = {}
             for r in lrecs:
-                if r["ts"].startswith(ym) and r["type"] == "支出":
+                if r["ts"].startswith(period) and r["type"] == "支出":
                     _c1 = r.get("cat1") or "未分类"
                     _c2 = r.get("cat2") or "未分类"
                     _amt = exp_amount(r)
                     _cat2_by_cat1.setdefault(_c1, {})
                     _cat2_by_cat1[_c1][_c2] = _cat2_by_cat1[_c1].get(_c2, ZERO) + _amt
+            _cat2_by_cat1 = {k: {k2: fnum(v2) for k2, v2 in v.items()}
+                             for k, v in _cat2_by_cat1.items()}
             cat_toggle_js = f"""
 <script>
 (function(){{
@@ -4513,7 +5392,7 @@ class Handler(BaseHTTPRequestHandler):
   // 1) 环形图 + 横向百分条切换（catViewToggle + catViewBars）
   var CAT1 = {json.dumps(_cat1_js, ensure_ascii=False)};
   var CAT2_BY_C1 = {json.dumps(_cat2_by_cat1, ensure_ascii=False)};
-  var CTOT = {_ctot};
+  var CTOT = {fnum(_ctot)};
   var PAL = {json.dumps(_pal[:len(_cat1_js)], ensure_ascii=False)};
   var donutToggle = document.getElementById('catViewToggle');
   var barsBox = document.getElementById('catViewBars');
@@ -4526,7 +5405,7 @@ class Handler(BaseHTTPRequestHandler):
         var pc = (d[1]/CTOT*100).toFixed(1);
         return '<div class="hbar"><div class="top"><span style="display:inline-flex;align-items:center;gap:6px">'
           + '<i style="width:8px;height:8px;border-radius:50%;background:'+PAL[i%PAL.length]+'"></i>'
-          + '<a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'#catViewList" style="text-decoration:none;color:inherit">'+esc(d[0])+'</a>'
+          + '<a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&y={y_param}&m={month_param}&cat1='+encodeURIComponent(d[0])+'#catViewList" style="text-decoration:none;color:inherit">'+esc(d[0])+'</a>'
           + '</span><span class="v">¥'+money(d[1])+'</span><span class="muted">'+pc+'%</span></div>'
           + '<div class="bar-wrap"><div class="bar exp" style="width:'+(d[1]/maxV*100).toFixed(1)+'%;background:'+PAL[i%PAL.length]+'"></div></div></div>';
       }}).join("");
@@ -4537,7 +5416,7 @@ class Handler(BaseHTTPRequestHandler):
       var pc=d[1]/CTOT*100;
       segs+=PAL[i%PAL.length]+" "+acc.toFixed(2)+"% "+(acc+pc).toFixed(2)+"%";
       acc+=pc;
-      leg+='<div><i style="background:'+PAL[i%PAL.length]+'"></i><a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'#catViewList" style="text-decoration:none;color:inherit">'+esc(d[0])+'</a>'
+      leg+='<div><i style="background:'+PAL[i%PAL.length]+'"></i><a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&y={y_param}&m={month_param}&cat1='+encodeURIComponent(d[0])+'#catViewList" style="text-decoration:none;color:inherit">'+esc(d[0])+'</a>'
         +'<span class="v">¥'+money(d[1])+'</span><span class="pc">'+pc.toFixed(1)+'%</span></div>';
     }});
     var donutEl=document.querySelector('.donut');
@@ -4583,12 +5462,12 @@ class Handler(BaseHTTPRequestHandler):
   flat.sort(function(a,b){{return b[2]-a[2];}});
   var smax = flat.length ? flat[0][2] : 0;
   function smallHTML(){{
-    if(!flat.length) return '<p class="muted">本月没有支出记录</p>';
+    if(!flat.length) return '<p class="muted">{period_word}没有支出记录</p>';
     var head = '<h4 style="margin:6px 0 8px;font-size:14px">小类金额（前 20）</h4>';
     var rows = flat.slice(0,20).map(function(d){{
       var pc = CTOT ? (d[2]/CTOT*100).toFixed(1) : '0.0';
       var w = smax ? (d[2]/smax*100).toFixed(1) : 0;
-      var link = '/stats?ledger='+encodeURIComponent('{ledger}')+'&ym={ym}&cat1='+encodeURIComponent(d[0])+'&cat2='+encodeURIComponent(d[1])+'#catViewList';
+      var link = '/stats?ledger='+encodeURIComponent('{ledger}')+'&y={y_param}&m={month_param}&cat1='+encodeURIComponent(d[0])+'&cat2='+encodeURIComponent(d[1])+'#catViewList';
       return '<div class="hbar"><div class="top"><span>'+esc(d[1])+' <span class="muted">· '+esc(d[0])+'</span></span>'
         + '<span class="v"><a href="'+link+'" style="text-decoration:none;color:inherit">¥'+money(d[2])+'</a></span>'
         + '<span class="muted">'+pc+'%</span></div>'
@@ -4611,13 +5490,19 @@ class Handler(BaseHTTPRequestHandler):
 
         self._send(page("统计", "", body, tab="stats",
                         ledger_html=ledger_topbar("/stats", recs, ledger,
-                                                  keep={"ym": ym, "cat1": _cat1_filter, "cat2": _cat2_filter},
+                                                  keep={"y": y_param, "m": month_param, "cat1": _cat1_filter, "cat2": _cat2_filter},
                                                   allow_all=True)))
 
     def _search(self, recs, get):
         q = get("q", "")
         ledger = get("ledger", "") or ALL_LEDGERS
         rb = get("rb", "")
+        refund_only = get("refund", "") == "1"
+        _cat_raw = get("cat", "")
+        _cat_ent = parse_entity(_cat_raw) if _cat_raw else None
+        if _cat_ent and _cat_ent.get("kind") != "category":
+            _cat_ent = None
+            _cat_raw = ""
         _t = get("type", "")
         start = get("start", "")
         end = get("end", "")
@@ -4638,6 +5523,10 @@ class Handler(BaseHTTPRequestHandler):
             rows = [r for r in rows if r.get("ts", "")[:10] >= start]
         if end:
             rows = [r for r in rows if r.get("ts", "")[:10] <= end]
+        if _cat_ent:
+            rows = [r for r in rows if _rec_matches(r, _cat_ent)]
+        if refund_only:
+            rows = [r for r in rows if is_refund(r)]
         if rb == "1":
             rows = [r for r in rows if reimburse_status(r) == 1]
         elif rb == "2":
@@ -4653,6 +5542,7 @@ class Handler(BaseHTTPRequestHandler):
             rows = [r for r in rows
                     if ql in (effective_type(r) +
                               (" 借贷" if effective_type(r) in LOAN_TYPES else "") +
+                              (" 退款" if is_refund(r) else "") +
                               (r.get("note") or "") + (r.get("merchant") or "") +
                               " ".join(r.get("tags") or []) +
                               (r.get("cat1") or "") + (r.get("cat2") or "") +
@@ -4661,6 +5551,27 @@ class Handler(BaseHTTPRequestHandler):
                     or (qamt is not None and abs(dec(r["amount"]) - qamt) < EPS)]
         rows = sorted(rows, key=lambda r: r["ts"], reverse=True)
         _total = len(rows)
+        # 汇总按当前筛选的全部结果算（不是本页）：支出净额含退款冲减，
+        # 转账与借贷另列、不计入收入/支出/结余，避免重复计。
+        _inc = sum(dec(r["amount"]) for r in rows if r["type"] == "收入")
+        _exp = sum(exp_amount(r) for r in rows if r["type"] == "支出")
+        _refund = sum(dec(r["amount"]) for r in rows if is_refund(r))
+        _transfer = sum(dec(r["amount"]) for r in rows if effective_type(r) == "转账")
+        _loan_in = sum(dec(r["amount"]) for r in rows
+                       if effective_type(r) in ("借入", "收款"))
+        _loan_out = sum(dec(r["amount"]) for r in rows
+                        if effective_type(r) in ("借出", "还款"))
+        _summary = (
+            '<div class="search-summary"><div class="search-summary-grid">'
+            f'<div><span class="k">笔数</span><span class="v">{_total} 笔</span></div>'
+            f'<div><span class="k">收入合计</span><span class="v inc">¥{money(_inc)}</span></div>'
+            f'<div><span class="k">支出合计</span><span class="v exp">¥{money(_exp)}</span></div>'
+            f'<div><span class="k">结余</span><span class="v">¥{money(_inc - _exp)}</span></div>'
+            '</div><div class="search-summary-note">'
+            f'转账 <b>¥{money(_transfer)}</b>　借入/收款 <b>¥{money(_loan_in)}</b>　'
+            f'借出/还款 <b>¥{money(_loan_out)}</b>（不计入收/支）'
+            + (f'　含退款 ¥{money(_refund)}（已冲减支出）' if _refund else '')
+            + '</div></div>')
         rows = rows[(_page - 1) * _pagesz:_page * _pagesz]
         type_opts = "".join(f'<option value="{t}"{" selected" if t == _t else ""}>{t}</option>'
                             for t in ("收入", "支出", "转账"))
@@ -4680,6 +5591,8 @@ class Handler(BaseHTTPRequestHandler):
             if end: qs.append(f'end={quote(end)}')
             if ledger != ALL_LEDGERS: qs.append(f'ledger={quote(ledger)}')
             if rb: qs.append(f'rb={rb}')
+            if refund_only: qs.append('refund=1')
+            if _cat_raw: qs.append(f'cat={quote(_cat_raw)}')
             qs.append(f'page={p}')
             return '/search?' + '&'.join(qs)
         _pg = ''
@@ -4691,25 +5604,34 @@ class Handler(BaseHTTPRequestHandler):
             if _page < _pages:
                 _pg += f'<a href="{_page_url(_page+1)}">下一页</a>'
             _pg += f'<span class="pager-meta">共 {_total} 笔，每页 {_pagesz} 笔</span></div>'
-        body = (f'<form method="get" action="/search"><div class="row"><div><label>搜关键词</label>'
+        body = (f'<form method="get" action="/search" class="search-filter"><div class="row"><div><label>搜关键词</label>'
                 f'<input name="q" value="{esc(q)}" placeholder="备注/商家/类别/使用人/账户/标签/金额"></div>'
                 f'<div><label>类型</label><select name="type"><option value="">全部</option>{type_opts}</select></div>'
                 f'<div><label>起始</label><input type="date" name="start" value="{esc(start)}"></div>'
                 f'<div><label>截止</label><input type="date" name="end" value="{esc(end)}"></div>'
                 f'<input type="hidden" name="ledger" value="{esc(ledger)}">'
-                f'<div style="display:none"><label>报销状态</label><select name="rb">{rbopts}</select></div>'
-                f'<div><button type="submit">搜索</button> <a class="btn" href="/search?ledger={esc(ledger)}">清除</a></div></div></form>'
-                f"{_pg}" + table(rows, show_ledger=True))
+                + (f'<input type="hidden" name="cat" value="{esc(_cat_raw)}">' if _cat_raw else '')
+                + ('<input type="hidden" name="refund" value="1">' if refund_only else '')
+                + f'<div style="display:none"><label>报销状态</label><select name="rb">{rbopts}</select></div>'
+                f'<div class="search-actions"><button type="submit">搜索</button><a class="btn btn-outline" href="/search?ledger={esc(ledger)}">清除</a></div></div></form>'
+                + (f'<div class="cat-filter-bar">退款筛选<span class="cat-chip">退款明细</span>'
+                   f'<span>共 {_total} 笔</span><a href="/settings/refund">返回退款管理</a>{_summary}</div>'
+                   if refund_only else
+                   f'<div class="cat-filter-bar">类别筛选<span class="cat-chip">{esc(entity_label(_cat_ent))}</span>'
+                   f'<span>共 {_total} 笔</span><a href="/settings/cats">返回类别管理</a>{_summary}</div>'
+                   if _cat_ent else _summary)
+                + f"{_pg}" + table(rows, show_ledger=True))
         self._send(page("搜索", "", body, tab="month",
                         ledger_html=ledger_topbar("/search", recs, ledger,
-                                                  keep={"q": q, "rb": rb, "type": _t, "start": start, "end": end},
+                                                  keep={"q": q, "rb": rb, "type": _t, "start": start, "end": end, "cat": _cat_raw,
+                                                        "refund": "1" if refund_only else ""},
                                                   allow_all=True)))
 
     def _reimburse(self, recs, get):
         """报销管理：列出待报销，勾选后填报销金额，保存即生成一笔报销款收入，并把勾选的改成已报销。"""
         done = get("done", "") == "1"
         pend = [r for r in recs if r["type"] == "支出" and reimburse_status(r) == 1]
-        pend.sort(key=lambda r: r["ts"])
+        pend.sort(key=lambda r: r["ts"], reverse=True)  # 最新在上面（日期倒序）
         total = sum(dec(r["amount"]) for r in pend)
         done_n = [r for r in recs if r["type"] == "支出" and reimburse_status(r) == 2]
         if pend:
@@ -5172,7 +6094,7 @@ function toggleCardSort(){
                 elif dlt < 0:
                     f[1] += -dlt
         names = settings_accounts(recs)  # 已去掉已删除的账户
-        groups = ["现金", "信用卡", "投资账户", "储值卡", "固定资产", "应收应付"]
+        groups = ACCOUNT_GROUPS
         grouped = {g: [] for g in groups}
         for a in names:
             grouped[acct_group(a)].append(a)
@@ -5328,7 +6250,7 @@ function toggleCardSort(){
         "cats": "类别管理", "merchants": "商家管理", "tags": "标签管理",
         "members": "成员管理", "reimburse": "报销管理", "refund": "退款管理",
         "sync": "同步与备份", "other": "其他设置", "about": "关于",
-        "migrate": "数据迁移", "trash": "回收站",
+        "migrate": "数据迁移", "trash": "回收站", "history": "变更记录",
     }
 
     def _settings(self, recs, get, section=""):
@@ -5405,8 +6327,11 @@ function toggleCardSort(){
                             f'{esc(entity_label(x))}（{entity_count(recs, x)} 笔）</option>')
             return "".join(opts)
 
+        _topbar_btn = ""  # 账户编辑时「查看明细」放页面标题行右侧，不占编辑卡标题行
+
         def edit_panel(sec, kind):
             """?edit= 时显示的编辑卡：改名（提示影响历史笔数）+ 删除（有数据先迁移）。"""
+            nonlocal _topbar_btn
             raw = get("edit", "")
             if not raw:
                 return ""
@@ -5415,21 +6340,43 @@ function toggleCardSort(){
                 return ""
             n = entity_count(recs, e)
             enc = esc(encode_entity(kind, e["name"], e["cat_kind"], e["parent"]))
-            warn = (f'<div class="warn-note">修改会影响所有之前的历史数据：'
-                    f'「{esc(e["name"])}」下有 <b>{n} 笔</b>历史记录，改名/迁移/删除都会同时改掉这些记录'
-                    f'（操作前自动备份）。</div>')
+            # 历史数据影响说明不在编辑页常驻，改名/迁移/删除点了以后在确认页提示
             rename_form = ""
-            if not (kind == "category" and e.get("parent") == "借贷"):
+            _fixed_big = kind == "category" and e.get("cat_kind") == "transfer1"
+            _fixed_loan = _is_fixed_loan_sub(e)
+            if _fixed_loan:
+                rename_form = ('<p class="hint">借贷默认同名小类是固定的，不能改名或删除；'
+                               '只能在其大类下新增其他小类（如车贷/垫付）。</p>')
+            elif _fixed_big:
+                rename_form = '<p class="hint">转账大类是固定的，不能改名或删除；只能改其下小类。</p>'
+            elif not (kind == "category" and e.get("parent") == "借贷"):
                 rename_form = (
-                    f'<form method="post" action="/settings/{sec}" '
-                    f'onsubmit="return confirm(\'改名将同时修改 {n} 笔历史记录，确定吗？\')">'
+                    f'<form method="post" action="/settings/{sec}">'
                     f'<input type="hidden" name="action" value="rename_entity">'
                     f'<input type="hidden" name="kind" value="{kind}">'
                     f'<input type="hidden" name="src" value="{enc}">'
                     f'<div class="inline-form"><input name="new_name" value="{esc(e["name"])}" '
                     f'autocomplete="off"><button type="submit">改名</button></div></form>')
             else:
-                rename_form = '<p class="hint">借入/借出/还款/收款是转账的固定细分，不能改名；可迁移数据后删除。</p>'
+                rename_form = '<p class="hint">转账大类是固定的，不能改名；只能改其下小类。</p>'
+            # 改名与迁移相邻成组、两个独立功能，与下面的账户设置分开
+            if _fixed_loan or _fixed_big:
+                migrate_form = ""
+            else:
+                _ret = f"/settings/{sec}?edit={quote(encode_entity(kind, e['name'], e['cat_kind'], e['parent']))}"
+                migrate_form = (
+                    f'<form method="post" action="/settings/{sec}" style="margin-top:10px">'
+                    f'<input type="hidden" name="action" value="migrate_entity">'
+                    f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
+                    f'<input type="hidden" name="kind" value="{kind}">'
+                    f'<input type="hidden" name="src" value="{enc}">'
+                    f'<input type="hidden" name="return_to" value="{esc(_ret)}">'
+                    f'<label>迁移（把 {n} 笔记录迁到另一个{ENTITY_KINDS[kind]}，不删除这个）</label>'
+                    f'<div class="inline-form"><select name="target" required>'
+                    f'<option value="">请选择迁移目标</option>{target_options(kind, e)}</select>'
+                    f'<button type="submit" class="btn-outline">迁移</button></div></form>')
+            rename_migrate = ('<div class="grp-title" style="margin-top:14px">改名与迁移</div>'
+                              f'<label>改名</label>{rename_form}{migrate_form}')
             if n:
                 _empty_opt = ('<option value="__empty__">留空（历史记录该字段清空）</option>'
                               if kind in ("merchant", "member", "tag") else "")
@@ -5447,16 +6394,33 @@ function toggleCardSort(){
                 del_btn = '删除（放入回收站）'
                 del_confirm = '删除并放入回收站，确定吗？'
             delete_form = (
-                f'<form method="post" action="/settings/{sec}" style="margin-top:14px" '
-                f'onsubmit="return confirm(\'{del_confirm}\')">'
+                f'<form method="post" action="/settings/{sec}" style="margin-top:14px">'
                 f'<input type="hidden" name="action" value="delete_entity">'
 f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 f'<input type="hidden" name="kind" value="{kind}">'
                 f'<input type="hidden" name="src" value="{enc}">'
                 f'{del_inner}<button type="submit" class="danger" '
                 f'style="width:100%">{del_btn}</button></form>')
+            if _fixed_loan or _fixed_big:
+                delete_form = ""  # 固定大类/借贷同名小类不给删除入口
             extra_form = ""
+            switches_form = ""
             if kind == "account":
+                # 隐藏/不计净资产常用，提到改名上面，拨动即保存
+                switches_form = (
+                    f'<form method="post" action="/settings/{sec}">'
+                    f'<input type="hidden" name="action" value="toggle_account_flags">'
+                    f'<input type="hidden" name="name" value="{esc(e["name"])}">'
+                    f'<div class="acct-switches">'
+                    f'<label class="switch-row"><span>隐藏账户</span>'
+                    f'<input type="checkbox" class="switch" name="hide" value="1"'
+                    f'{" checked" if e["name"] in hid else ""} '
+                    f'onchange="this.form.submit()"></label>'
+                    f'<label class="switch-row"><span>不计入净资产</span>'
+                    f'<input type="checkbox" class="switch" name="ignore" value="1"'
+                    f'{" checked" if e["name"] in ignore else ""} '
+                    f'onchange="this.form.submit()"></label>'
+                    f'</div></form>')
                 _m = acct_meta(e["name"])
                 def _fee_fields(_m):
                     _r = _m.get("annual_fee_rule") or {}
@@ -5473,10 +6437,11 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                         for i in range(1, 13))
                     return (f'<div><label>免年费方式</label>'
                             f'<select name="fee_mode">{_opts}</select></div>'
-                            f'<div><label>要求（次数/积分/金额，可空）</label>'
+                            f'<div><label>免年费要求</label>'
                             f'<input name="fee_need" type="number" step="any" min="0" '
-                            f'inputmode="decimal" value="{_v(_r.get("need"))}"></div>'
-                            f'<div><label>年费到期月（只选月份，年份自动算）</label>'
+                            f'inputmode="decimal" value="{_v(_r.get("need"))}" '
+                            f'placeholder="次数/积分/金额，可空"></div>'
+                            f'<div class="span2"><label>年费到期月</label>'
                             f'<select name="fee_month">{_mopts}</select></div>')
                 _grp = acct_group(e["name"])
                 _gopts = "".join(
@@ -5491,35 +6456,34 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                     f'<div class="grp-title" style="margin-top:0">账户设置</div>'
                     f'<div class="acct-edit-grid">'
                     f'<div><label>分组</label><select name="group">{_gopts}</select></div>'
-                    f'<div><label>账单日（出账日，1-31，可空）</label>'
+                    f'<div><label>账单日</label>'
                     f'<input name="statement_day" type="number" min="1" max="31" '
-                    f'inputmode="numeric" value="{_v(_m["statement_day"])}" placeholder="如 11"></div>'
-                    f'<div><label>还款日（可空）</label>'
-                    f'<select name="due_day_mode" style="margin-bottom:4px">'
+                    f'inputmode="numeric" value="{_v(_m["statement_day"])}" '
+                    f'placeholder="出账日 1-31，可空"></div>'
+                    f'<div><label>还款方式</label>'
+                    f'<select name="due_day_mode" '
+                    f'onchange="document.querySelector(\'input[name=due_day]\').placeholder='
+                    f'this.value==\'offset\'?\'账单日后几天 1-60，可空\':\'每月几号 1-31，可空\'">'
                     f'<option value="fixed"{" selected" if _m.get("due_day_mode") != "offset" else ""}>固定日期</option>'
                     f'<option value="offset"{" selected" if _m.get("due_day_mode") == "offset" else ""}>账单日后 N 天</option>'
-                    f'</select>'
+                    f'</select></div>'
+                    f'<div><label>还款日</label>'
                     f'<input name="due_day" type="number" min="1" max="60" '
                     f'inputmode="numeric" value="{_v(_m["due_day"])}" '
-                    f'placeholder="每月几号（1-31），或账单日后几天（1-60）"></div>'
-                    f'<div><label>信用额度（元，可空）</label>'
+                    f'placeholder="{"账单日后几天 1-60，可空" if _m.get("due_day_mode") == "offset" else "每月几号 1-31，可空"}"></div>'
+                    f'<div><label>信用额度</label>'
                     f'<input name="credit_limit" type="number" step="0.01" min="0" '
-                    f'inputmode="decimal" value="{_v(_m["credit_limit"])}"></div>'
-                    f'<div><label>年费（元，可空）</label>'
+                    f'inputmode="decimal" value="{_v(_m["credit_limit"])}" '
+                    f'placeholder="元，可空"></div>'
+                    f'<div><label>年费</label>'
                     f'<input name="annual_fee" type="number" step="0.01" min="0" '
-                    f'inputmode="decimal" value="{_v(_m["annual_fee"])}"></div>'
+                    f'inputmode="decimal" value="{_v(_m["annual_fee"])}" '
+                    f'placeholder="元，可空"></div>'
                     + _fee_fields(_m)
                     + f'</div>'
-                    f'<div class="acct-switches">'
-                    f'<label class="switch-row"><span>隐藏账户</span>'
-                    f'<input type="checkbox" class="switch" name="hide" value="1"'
-                    f'{" checked" if e["name"] in hid else ""}></label>'
-                    f'<label class="switch-row"><span>不计入净资产</span>'
-                    f'<input type="checkbox" class="switch" name="ignore" value="1"'
-                    f'{" checked" if e["name"] in ignore else ""}></label>'
-                    f'</div>'
                     f'<p class="hint">账单日决定账单月周期和账户详情的月份划分；'
-                    f'还款日/额度/年费显示在账户详情和账单页。留空表示不设置。</p>'
+                    f'还款日/额度/年费显示在账户详情和账单页；年费到期月只选月份，年份自动算。'
+                    f'留空表示不设置。</p>'
                     f'<button type="submit" style="width:100%">保存账户设置</button></form>')
             elif kind == "ledger":
                 _hidden = e["name"] in hidden_ledgers()
@@ -5538,9 +6502,21 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 '点卡片右上「设置」改该卡账单日/还款日/年费。还款日标「推算」的是按银行免息期估的，'
                 '在设置→账户管理里填真实还款日后以设置为准。</p>'
                 if kind == "account" and get("from", "") == "cards" else "")
-            return (_back_cards + f'<div class="add-card"><h3 style="display:flex!important">编辑'
-                    f'{ENTITY_KINDS[kind]}：{esc(entity_label(e))}</h3>{warn}'
-                    f'{rename_form}{extra_form}{delete_form}</div>' + _card_guide)
+            _title_name = entity_label(e) if kind == "category" else e["name"]
+            _title_extra = ""
+            _detail_btn = ""
+            if kind == "account":
+                _bal = sum((acct_delta(r, e["name"]) for r in recs), ZERO)
+                _title_extra = f' · 余额 ¥{money(_bal)}'
+                _href = f'/account?name={quote(e["name"])}'
+                _topbar_btn = f'<a class="btn btn-sm detail-btn-mobile" href="{_href}">查看明细</a>'
+                _detail_btn = (f'<a class="btn btn-sm detail-btn-wide" '
+                               f'style="margin-left:auto;flex:none" href="{_href}">查看明细</a>')
+            # 顺序：开关→账户设置→保存→改名与迁移/删除区
+            return (_back_cards + f'<div class="add-card">'
+                    f'<h3 style="display:flex!important;align-items:center;gap:8px">编辑'
+                    f'{ENTITY_KINDS[kind]}：{esc(_title_name)} · {n} 笔{_title_extra}{_detail_btn}</h3>'
+                    f'{switches_form}{extra_form}{rename_migrate}{delete_form}</div>' + _card_guide)
 
         def add_form(sec, kind, placeholder, extra=""):
             return (f'<div class="grp-title">新增{ENTITY_KINDS[kind]}</div>'
@@ -5577,6 +6553,7 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 + row("members", "成员管理", "使用人", "#db2777", "员", f"{len(member_cnt)} 个") \
                 + row("migrate", "数据迁移", "把某账户/商家/类别等的数据批量迁到另一个", "#0891b2", "迁") \
                 + row("trash", "回收站", "删除的记录和项目，可恢复", "#78716c", "收", f"{trash_n} 项") \
+                + row("history", "变更记录", "所有字段变更，可搜索勾选批量恢复", "#0f766e", "变") \
                 + '</div></div><div>' \
                 + '<div class="grp-title">财务</div><div class="list-card">' \
                 + '<a class="app-row" href="/cards"><span class="ic" style="background:#b91c1c">卡</span>'
@@ -5707,9 +6684,7 @@ markAmt();
                     f'导出这个空间（zip）</a></p>')
                 if not _is_cur and _sp["id"] != "default":
                     _parts.append(
-                        f'<form method="post" action="/settings/spaces" style="margin-top:10px" '
-                        f'onsubmit="return confirm(\'删除这个记账空间？'
-                        f'数据目录会移到备份区，不会真删。\')">'
+                        f'<form method="post" action="/settings/spaces" style="margin-top:10px">'
                         f'<input type="hidden" name="action" value="delete_space">'
                         f'<input type="hidden" name="space_id" value="{esc(_sp["id"])}">'
 f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
@@ -5822,65 +6797,98 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
             body = "".join(parts)
 
         elif section == "cats":
-            exp_txt = "\n".join(f"{k}：" + "、".join(v)
-                                for k, v in cats_cfg.get("expense", {}).items())
+            def _cat_txt(d):
+                return chr(10).join(f"{k}：" + "、".join(v) for k, v in d.items())
             def cat_card(name, field, rows_n, val, hint):
                 return (f'<div class="edit-card"><h3>{name}</h3><p class="hint">{hint}</p>'
                         f'<textarea name="{field}" rows="{rows_n}">{esc(val)}</textarea></div>')
             _cat_ents = _cat_entities(recs)
-            _big_opts = "".join(f'<option value="{esc(b)}">{esc(b)}</option>'
-                                for b in (cats_cfg.get("expense") or {}))
+            # 新增类别：支出/收入大类与小类、转账小类（转账大类固定不给加）
+            _add_opts = "".join(
+                f'<option value="{k}">{CAT_KINDS[k]}</option>'
+                for k in ("expense1", "expense2", "income1", "income2", "transfer2"))
+            _parent_opts = "".join(
+                f'<option value="{esc(b)}">{esc(b)}</option>'
+                for b in list(cats_cfg.get("expense") or {})
+                + list(cat_dict("income", cats_cfg.get("income")))
+                + FIXED_CAT1["transfer"])
+            # 逐个管理：按类型+大类折叠，默认收起，点大类展开小类
             _cat_rows = ""
-            for _ck in ("expense1", "expense2", "income", "transfer"):
-                _items = [x for x in _cat_ents if x["cat_kind"] == _ck]
-                if not _items:
+            for _kind, _label in (("expense", "支出"), ("income", "收入"),
+                                  ("transfer", "转账")):
+                _bigs = [x for x in _cat_ents if x["cat_kind"] == _kind + "1"]
+                if not _bigs:
                     continue
-                _cat_rows += (f'<div class="grp-title">{CAT_KINDS[_ck]}（{len(_items)}）</div>'
-                              '<div class="list-card">')
-                for x in _items:
-                    _disp = (f'{esc(x["parent"])}/{esc(x["name"])}'
-                             if _ck == "expense2" or x.get("parent") == "借贷"
-                             else esc(x["name"]))
-                    _cat_rows += list_row(
-                        _disp + _src_badge(_cat_is_builtin(
-                            "expense" if _ck.startswith("expense") else _ck,
-                            x["name"], x["parent"])), "",
-                        f'<span class="cnt">{entity_count(recs, x)} 笔</span>'
-                        '<span class="chev">›</span>',
-                        href=edit_href("cats", x))
-                _cat_rows += '</div>'
+                _cat_rows += f'<div class="grp-title">{_label}类别</div>'
+                for _big in _bigs:
+                    _subs = [x for x in _cat_ents
+                             if x["cat_kind"] == _kind + "2"
+                             and x["parent"] == _big["name"]]
+                    _fixed = _kind == "transfer"
+                    _cat_rows += (
+                        f'<details class="acct-fold" data-keep="set-cat-{_kind}-{esc(_big["name"])}">'
+                        f'<summary>{esc(_big["name"])}'
+                        + _src_badge(_cat_is_builtin(_kind, _big["name"]))
+                        + (f'<span class="cnt">固定大类 · {len(_subs)} 个小类 · </span>'
+                           if _fixed else
+                           f'<span class="cnt">{len(_subs)} 个小类 · </span>')
+                        + f'<span class="cnt cnt-link" role="link" title="查看该类别明细" '
+                          f'onclick="event.preventDefault();event.stopPropagation();'
+                          f'location.href=\'{cat_search_href(_big)}\'">'
+                          f'{entity_count(recs, _big)} 笔</span>' 
+                        + '<span class="chev">⌄</span></summary>')
+                    if not _fixed:
+                        _cat_rows += list_row(
+                            "改名/删除这个大类", "",
+                            '<span class="chev">›</span>',
+                            href=edit_href("cats", _big))
+                    for x in _subs:
+                        _cat_rows += list_row(
+                            esc(x["name"]) + _src_badge(
+                                _cat_is_builtin(_kind, x["name"], x["parent"])), "",
+                            f'<span class="cnt cnt-link" role="link" title="查看该类别明细" '
+                            f'onclick="event.preventDefault();event.stopPropagation();'
+                            f'location.href=\'{cat_search_href(x)}\'">'
+                            f'{entity_count(recs, x)} 笔</span>'
+                            '<span class="chev">›</span>',
+                            href=edit_href("cats", x))
+                    _cat_rows += '</details>'
             body = head + edit_panel("cats", "category") \
                 + '<div class="grp-title">新增类别</div>' \
                 + '<form method="post" action="/settings/cats"><div class="add-card">' \
                 + '<input type="hidden" name="action" value="add_entity">' \
                 + '<input type="hidden" name="kind" value="category">' \
                 + '<div class="inline-form"><select name="cat_kind" aria-label="类别类型">' \
-                + "".join(f'<option value="{k}">{v}</option>' for k, v in CAT_KINDS.items()) \
-                + f'</select><select name="parent" aria-label="所属大类（支出小类用）">{_big_opts}</select>' \
+                + _add_opts \
+                + f'</select><select name="parent" aria-label="所属大类">{_parent_opts}</select>' \
                 + '<input name="name" placeholder="新类别名字" autocomplete="off" required>' \
                 + '<button type="submit">＋新增</button></div>' \
-                + '<p class="hint" style="margin-top:8px">支出小类要选所属大类；其他类型不用管大类那一栏。</p></div></form>' \
-                + '<div class="grp-title">逐个管理（点一行进设置，改名会同时改历史记录）</div>' \
+                + '<p class="hint" style="margin-top:8px">支出、收入大类可新增/改名；转账大类固定，' \
+                  '只能在其下加小类（小类要选所属大类）。</p></div></form>' \
+                + '<div class="grp-title">逐个管理（点大类展开小类，改名会同时改历史记录）</div>' \
                 + _cat_rows \
                 + '<p class="grp-note" style="margin:4px 4px 12px">下面是整表编辑：改完点底部保存，' \
-                  + '记一笔里的类别选择会同步更新。与程序自带默认同名的算「自带」，其余算「自加」。</p>' \
+                  + '记一笔里的类别选择会同步更新。转账大类固定，改了大类名保存时会被还原，' \
+                  + '只改小类。与程序自带默认同名的算「自带」，其余算「自加」。</p>' \
                 + '<form method="post" action="/settings/cats">' \
-                + cat_card("支出类别", "expense_cats", 10, exp_txt,
-                           "每行一个大类，格式：大类：小类1、小类2") \
+                + cat_card("支出类别", "expense_cats", 10,
+                           _cat_txt(cats_cfg.get("expense") or {}),
+                           "每行一个大类，格式：大类：小类1、小类2（大类可改）") \
                 + cat_card("收入类别", "income_cats", 6,
-                           "\n".join(cats_cfg.get("income", [])), "每行一个") \
-                + cat_card("转账类别", "transfer_cats", 4,
-                           "\n".join(cats_cfg.get("transfer", [])),
-                           "每行一个；借入/借出/还款/收款是固定细分，细分小类（如人情）也写这里") \
+                           _cat_txt(cat_dict("income", cats_cfg.get("income"))),
+                           "每行一个大类，格式：大类：小类1、小类2（大类可改）") \
+                + cat_card("转账类别", "transfer_cats", 5,
+                           _cat_txt(cat_dict("transfer", cats_cfg.get("transfer"))),
+                           "大类固定（转账/借入/借出/还款/收款），只改小类；借贷小类默认同名") \
                 + '<div class="savebar"><button type="submit">保存类别</button></div></form>' \
                 + '<div class="grp-title danger-zone">恢复与清理</div>' \
                   + '<form method="post" action="/settings/cats"><div class="list-card">' \
                   + '<button type="submit" name="action" value="restore_defaults" class="app-row" ' \
-                  + 'onclick="return confirm(\'恢复默认类别？只改类别配置，不动历史记录。\')">' \
+                  + '>' \
                   + '<span class="mid"><span class="nm">恢复默认类别</span>' \
                   + '<span class="sub" style="display:block">回到程序自带类别，默认成员恢复为「自己」</span></span></button>' \
                   + '<button type="submit" name="action" value="clear_custom" class="app-row" ' \
-                  + 'onclick="return confirm(\'清除自加类别？只保留自带类别，不动历史记录。\')">' \
+                  + '>' \
                   + '<span class="mid"><span class="nm">清除自加类别</span>' \
                   + '<span class="sub" style="display:block">给别人用时去掉自己加的类别</span></span></button>' \
                   + '</div></form>' \
@@ -5957,8 +6965,12 @@ b.style.display=(b.textContent.indexOf(sms.value)!==-1)?"":"none";});});
                 + f'<div class="set-hero"><div class="big">退款 ¥{money(refund_amt)}</div>' \
                   + f'<div class="sub">{len(refunds)} 笔退款记录</div></div>' \
                 + '<div class="grp-title">管理</div><div class="list-card">' \
+                  + '<a class="app-row" href="/search?refund=1"><span class="mid">' \
+                  + '<span class="nm">查看退款明细</span>' \
+                  + '<span class="sub" style="display:block">显示全部退款记录，可再按关键词、日期搜索</span></span>' \
+                  + '<span class="chev">›</span></a>' \
                   + '<a class="app-row" href="/search"><span class="mid">' \
-                  + '<span class="nm">搜索记录</span>' \
+                  + '<span class="nm">搜索原支出记退款</span>' \
                   + '<span class="sub" style="display:block">找到原支出后点进详情记退款</span></span>' \
                   + '<span class="chev">›</span></a></div>' \
                   + '<p class="grp-note">记退款：打开原支出详情，点「退款」。退款按净额冲减支出。</p>'
@@ -6142,7 +7154,7 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                   '多台设备就共用同一份数据。应用不参与，这里也不需要任何设置。</p>' \
                 + '<div style="word-break:break-all;background:#f6f7f9;border-radius:10px;'
                   'padding:10px 12px;font-family:ui-monospace,Consolas,monospace;font-size:13px">'
-                + esc(HERE) + '</div>' \
+                + esc(sync_display_dir()) + '</div>' \
                 + '<p class="hint">目录里放着 spaces/（各空间记录）、spaces.json、config.json。'
                   '同步软件生成的冲突副本，应用打开页面时会自动检测并合并：'
                   'Syncthing / Resilio 的 .sync-conflict-* 副本、'
@@ -6262,8 +7274,7 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                             f'笔数和金额不变）。迁移不删除源，删除请去对应管理页。</div>')
                 if _dst["name"]:
                     _preview += (
-                        f'<form method="post" action="/settings/migrate" '
-                        f'onsubmit="return confirm(\'将把 {_n} 笔历史记录迁移到目标，确定吗？\')">'
+                        f'<form method="post" action="/settings/migrate">'
                         f'<input type="hidden" name="action" value="migrate_entity">'
 f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                         f'<input type="hidden" name="kind" value="{_kind}">'
@@ -6278,24 +7289,200 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 + '<p class="hint">选好源和目标后，下面会显示影响笔数并出现确认按钮。</p></div></form>' \
                 + _preview
 
+        elif section == "history":
+            _q = get("q", "").strip()
+            _old_q = get("old", "").strip()
+            _new_q = get("new", "").strip()
+            _field = get("field", "")
+            _start, _end = get("start", ""), get("end", "")
+            _all = list(_state.get("by_uuid", {}).values())
+            _rows_h = []
+            for r in _all:
+                for hid, e in history_entries(r):
+                    _at = str(e.get("at") or "")
+                    if _field and e.get("field") != _field:
+                        continue
+                    if _start and _at[:10] < _start:
+                        continue
+                    if _end and _at[:10] > _end:
+                        continue
+                    # 旧值/新值可分别留空：只填旧值=从该值变走，只填新值=变到该值，
+                    # 都填=从旧值变到新值（如从 B 变 A）；按显示值和原始值一起匹配。
+                    if _old_q:
+                        _ov = (hist_val(e.get("field", ""), e.get("old")) + " "
+                               + str(e.get("old")))
+                        if _old_q.lower() not in _ov.lower():
+                            continue
+                    if _new_q:
+                        _nv = (hist_val(e.get("field", ""), e.get("new")) + " "
+                               + str(e.get("new")))
+                        if _new_q.lower() not in _nv.lower():
+                            continue
+                    if _q:
+                        _hay = " ".join([hist_text(e), cat_label(r),
+                                         r.get("account") or "",
+                                         r.get("account2") or "",
+                                         r.get("member") or "",
+                                         r.get("merchant") or "",
+                                         r.get("note") or "",
+                                         r.get("ledger") or "",
+                                         str(e.get("old")), str(e.get("new"))])
+                        if _q.lower() not in _hay.lower():
+                            continue
+                    _rows_h.append((r, hid, e))
+            _rows_h.sort(key=lambda x: str(x[2].get("at") or ""), reverse=True)
+            _total_h = len(_rows_h)
+            _rows_h = _rows_h[:300]
+            _fopts = '<option value="">全部字段</option>' + "".join(
+                f'<option value="{k}"{" selected" if _field == k else ""}>{v}</option>'
+                for k, v in list(HISTORY_LABELS.items()) + [("_event", "创建")])
+            _items_html = ""
+            for r, hid, e in _rows_h:
+                _href = (f"/settings/trash?record={quote(r['uuid'])}"
+                         if r.get("deleted") else f"/record?id={quote(r['uuid'])}")
+                _cb = ""
+                if e.get("event") != "create":
+                    _cb = (f'<input type="checkbox" name="items" '
+                           f'value="{esc(r["uuid"])}|{hid}" '
+                           f'style="width:20px;height:20px;flex:none;margin-top:2px">')
+                _items_html += (
+                    f'<div class="hist-row">{_cb}<div class="hm">'
+                    f'<div class="ht">{esc(str(e.get("at") or "")[:16].replace("T", " "))}'
+                    f' · <a href="{_href}">{esc(effective_type(r))} {esc(cat_label(r))} '
+                    f'¥{money(dec(r["amount"]))} {esc(r["ts"][:10])}</a>'
+                    f'{"（已删除）" if r.get("deleted") else ""}</div>'
+                    f'{esc(hist_text(e))}</div></div>')
+            body = head \
+                + '<form method="get" action="/settings/history"><div class="add-card">' \
+                + f'<label>关键词（账户/商家/备注等，可留空）</label><input name="q" value="{esc(_q)}" autocomplete="off">' \
+                + '<div style="display:flex;gap:8px">' \
+                + f'<div style="flex:1"><label>旧值（从什么变更，可留空）</label><input name="old" value="{esc(_old_q)}" placeholder="例：家庭" autocomplete="off"></div>' \
+                + f'<div style="flex:1"><label>新值（变更到什么，可留空）</label><input name="new" value="{esc(_new_q)}" placeholder="例：自己" autocomplete="off"></div></div>' \
+                + '<p class="hint">只填旧值：从该值变走的；只填新值：变到该值的；两个都填：从旧值变到新值的。</p>' \
+                + f'<label>字段</label><select name="field">{_fopts}</select>' \
+                + '<div style="display:flex;gap:8px">' \
+                + f'<div style="flex:1"><label>变更日期从</label><input type="date" name="start" value="{esc(_start)}"></div>' \
+                + f'<div style="flex:1"><label>变更日期到</label><input type="date" name="end" value="{esc(_end)}"></div></div>' \
+                + '<div class="savebar" style="display:flex;gap:8px"><button type="submit" style="flex:1;width:auto">搜索</button>' \
+                + '<a class="btn btn-outline" style="display:flex;align-items:center" href="/settings/history">清除</a></div></div></form>' \
+                + f'<div class="grp-title">变更记录（{_total_h} 条{"，只显示最近 300 条" if _total_h > 300 else ""}）</div>' \
+                + ('<form method="post" action="/settings/history">'
+                   '<input type="hidden" name="action" value="history_restore">'
+                   '<input type="hidden" name="back" value="/settings/history">'
+                   '<div class="card"><label style="display:flex;gap:8px;align-items:center">'
+                   '<input type="checkbox" style="width:20px;height:20px" '
+                   'onchange="var v=this.checked;document.querySelectorAll(\'input[name=items]\').forEach(function(c){c.checked=v})">'
+                   '全选本页</label>' + _items_html + '</div>'
+                   '<div class="savebar"><button type="submit">恢复勾选的旧值</button></div></form>'
+                   if _rows_h else '<div class="empty">没有符合的变更记录。旧记录从现在起的修改会自动记录。</div>') \
+                + '<p class="grp-note">恢复会把勾选条目的字段改回旧值，恢复本身也会记入变更记录，可再撤销。' \
+                  + '旧值对应的账户/类别/商家等已不存在时，会先提示创建或选现有目标，不会直接恢复成不存在的值。</p>'
+
         elif section == "trash":
             _entries = trash_entries()
             _del_recs = load_deleted_records()
             _kind_name = dict(ENTITY_KINDS)
+            _detail_body = None
+            _item_id, _rec_id = get("item", ""), get("record", "")
+            if _item_id or _rec_id:
+                def _drow(k, v):
+                    return (f'<div class="trash-detail-row"><span>{esc(k)}</span>'
+                            f'<span class="v">{esc(v)}</span></div>') if v not in ("", None) else ""
+                def _dops(restore_act, purge_act, field, val):
+                    return ('<div class="form-actions" style="display:flex;gap:8px">'
+                            f'<form method="post" action="/settings/trash" style="flex:1;display:flex">'
+                            f'<input type="hidden" name="action" value="{restore_act}">'
+                            f'<input type="hidden" name="{field}" value="{esc(val)}">'
+                            '<button type="submit" style="flex:1">恢复</button></form>'
+                            f'<form method="post" action="/settings/trash" style="flex:1;display:flex">'
+                            f'<input type="hidden" name="action" value="{purge_act}">'
+                            f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
+                            f'<input type="hidden" name="{field}" value="{esc(val)}">'
+                            '<button type="submit" class="danger" style="flex:1">彻底删除</button></form>'
+                            '<a class="btn btn-ghost btn-sm" style="flex:1" href="/settings/trash">返回回收站</a></div>')
+                _back = '<div class="subbar"><a class="back-btn" href="/settings/trash">‹ 回收站</a></div>'
+                if _rec_id:
+                    r = next((x for x in _del_recs if x["uuid"] == _rec_id), None)
+                    if not r:
+                        _detail_body = head + _back + '<div class="empty">回收站里找不到这笔记录</div>'
+                    else:
+                        _cls, _sign = amt_cls_sign(r)
+                        _a1, _a2 = ("转出账户", "转入账户") if effective_type(r) in ("转账", "借出", "还款") else (("转入账户", "转出账户") if effective_type(r) in ("借入", "收款") else ("账户", "账户2"))
+                        _rows_d = [("类型", effective_type(r)), ("大类", r.get("cat1", "")),
+                                   ("小类", r.get("cat2", "")),
+                                   ("金额", f"{_sign}¥{money(r['amount'])}"),
+                                   ("利息", f"¥{money(r['interest'])}" if r.get("interest") is not None else ""),
+                                   ("时间", (r.get("ts") or "")[:16]), ("账本", r.get("ledger", "")),
+                                   (_a1, r.get("account", "")), (_a2, r.get("account2") or ""),
+                                   ("使用人", r.get("member", "")), ("商家", r.get("merchant", "") or "无商家"),
+                                   ("报销", reimburse_label(r) or "非报销"),
+                                   ("标签", " ".join(r.get("tags") or [])),
+                                   ("备注", r.get("note", "") or "无备注"),
+                                   ("退款关联原支出", r.get("refund_of") or ""),
+                                   ("报销关联原支出", f"{len(r.get('reimburse_of') or [])} 笔" if r.get("reimburse_of") else ""),
+                                   ("删除时间", (r.get("updated_at") or "")[:16].replace("T", " ")),
+                                   ("来源", r.get("source", "")), ("记录ID", r["uuid"])]
+                        _detail_body = (head + _back
+                            + f'<div class="card"><div style="display:flex;justify-content:space-between;align-items:center">'
+                              f'<b style="font-size:18px">{esc(cat_label(r))}</b>'
+                              f'<b class="amt-{_cls}" style="font-size:26px">{_sign}{money(r["amount"])}</b></div>'
+                              '<p class="muted">已删除明细（只读），恢复后回到原账本。</p></div>'
+                            + '<div class="card">' + "".join(_drow(k, v) for k, v in _rows_d) + '</div>'
+                            + _render_attachments(r.get("attachments", []), detail=True)
+                            + history_card(r, f"/settings/trash?record={r['uuid']}")
+                            + _dops("record_restore", "record_purge", "record_id", r["uuid"]))
+                else:
+                    x = next((e for e in _entries if e.get("id") == _item_id), None)
+                    if not x:
+                        _detail_body = head + _back + '<div class="empty">回收站里找不到这一项</div>'
+                    else:
+                        d = x.get("data") or {}
+                        _rule = d.get("annual_fee_rule") or {}
+                        _rule_s = ""
+                        if isinstance(_rule, dict) and _rule:
+                            _rule_s = "，".join(f"{k}={v}" for k, v in _rule.items() if v not in ("", None))
+                        try:
+                            _cur_n = entity_count(recs, {"kind": x["kind"], "name": x["name"],
+                                                         "cat_kind": d.get("cat_kind", ""),
+                                                         "parent": d.get("parent", "")})
+                        except Exception:
+                            _cur_n = ""
+                        _rows_d = [("名称", x["name"]),
+                                   ("类型", _kind_name.get(x["kind"], x["kind"])),
+                                   ("类别类型", CAT_KINDS.get(d.get("cat_kind"), "")),
+                                   ("所属大类", d.get("parent", "")),
+                                   ("小类", "、".join(d.get("subs") or [])),
+                                   ("分组", d.get("group", "")),
+                                   ("隐藏", "是" if d.get("hidden") else "否"),
+                                   ("不计入净资产", "是" if d.get("ignore") else "否"),
+                                   ("账单日", f"每月{d['statement_day']}号" if d.get("statement_day") else ""),
+                                   ("还款方式", {"fixed": "固定日期", "offset": "账单日后天数"}.get(d.get("due_day_mode"), "")),
+                                   ("还款日", str(d["due_day"]) if d.get("due_day") is not None else ""),
+                                   ("信用额度", f"¥{money(d['credit_limit'])}" if d.get("credit_limit") is not None else ""),
+                                   ("年费", f"¥{money(d['annual_fee'])}" if d.get("annual_fee") is not None else ""),
+                                   ("免年费规则", _rule_s),
+                                   ("当前同名记录", f"{_cur_n} 笔" if _cur_n != "" else ""),
+                                   ("删除时间", (x.get("deleted_at") or "")[:16].replace("T", " "))]
+                        _detail_body = (head + _back
+                            + f'<div class="card"><b style="font-size:18px">{esc(x["name"])}</b>'
+                              f'<p class="muted">已删除{_kind_name.get(x["kind"], x["kind"])}（只读）。'
+                              '恢复只恢复名称/配置，不会把已迁移走的记录迁回来。</p></div>'
+                            + '<div class="card">' + "".join(_drow(k, v) for k, v in _rows_d) + '</div>'
+                            + _dops("trash_restore", "trash_purge", "trash_id", x["id"]))
             _rows = ""
             for x in reversed(_entries):
                 _rows += (
-                    '<div class="app-row trash-row"><span class="mid">'
+                    '<div class="app-row trash-row">'
+                    f'<a class="mid" href="/settings/trash?item={quote(x["id"])}">'
                     f'<span class="nm">{esc(x["name"])}</span>'
                     f'<span class="sub" style="display:block">{_kind_name.get(x["kind"], x["kind"])}'
-                    f' · {esc((x.get("deleted_at") or "")[:16].replace("T", " "))} 删除</span></span>'
+                    f' · {esc((x.get("deleted_at") or "")[:16].replace("T", " "))} 删除</span></a>'
                     '<span class="ops">'
                     f'<form method="post" action="/settings/trash" style="display:inline">'
                     f'<input type="hidden" name="action" value="trash_restore">'
                     f'<input type="hidden" name="trash_id" value="{esc(x["id"])}">'
                     f'<button type="submit">恢复</button></form>'
-                    f'<form method="post" action="/settings/trash" style="display:inline" '
-                    f'onsubmit="return confirm(\'彻底删除这条？恢复不了。\')">'
+                    f'<form method="post" action="/settings/trash" style="display:inline">'
                     f'<input type="hidden" name="action" value="trash_purge">'
 f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                     f'<input type="hidden" name="trash_id" value="{esc(x["id"])}">'
@@ -6304,23 +7491,23 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
             _rec_rows = ""
             for r in _del_recs[:100]:
                 _rec_rows += (
-                    '<div class="app-row trash-row"><span class="mid">'
+                    '<div class="app-row trash-row">'
+                    f'<a class="mid" href="/settings/trash?record={quote(r["uuid"])}">'
                     f'<span class="nm">{esc(effective_type(r))} {esc(cat_label(r))} ¥{money(dec(r["amount"]))}</span>'
                     f'<span class="sub" style="display:block">{esc(r["ts"][:16])} · {esc(r["ledger"])}'
-                    f'{" · " + esc(r["note"]) if r.get("note") else ""}</span></span>'
+                    f'{" · " + esc(r["note"]) if r.get("note") else ""}</span></a>'
                     '<span class="ops">'
                     f'<form method="post" action="/settings/trash" style="display:inline">'
                     f'<input type="hidden" name="action" value="record_restore">'
                     f'<input type="hidden" name="record_id" value="{esc(r["uuid"])}">'
                     f'<button type="submit">恢复</button></form>'
-                    f'<form method="post" action="/settings/trash" style="display:inline" '
-                    f'onsubmit="return confirm(\'彻底删除这笔记录？恢复不了（操作前自动备份）。\')">'
+                    f'<form method="post" action="/settings/trash" style="display:inline">'
                     f'<input type="hidden" name="action" value="record_purge">'
 f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                     f'<input type="hidden" name="record_id" value="{esc(r["uuid"])}">'
                     f'<button type="submit" class="danger">彻底删除</button></form>'
                     '</span></div>')
-            body = head \
+            body = _detail_body if _detail_body is not None else head \
                 + f'<div class="grp-title">删除的项目（{len(_entries)}）</div>' \
                 + (f'<div class="list-card">{_rows}</div>' if _entries
                    else '<div class="empty">没有删除的项目</div>') \
@@ -6330,7 +7517,7 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 + ('<p class="grp-note">明细只显示最近删除的 100 笔。</p>'
                    if len(_del_recs) > 100 else '') \
                 + '<p class="grp-note">恢复项目只恢复名称/配置，不会把已迁移走的记录迁回来；' \
-                  + '彻底删除明细会从数据文件移除该笔（操作前自动备份）。</p>'
+                  + '彻底删除明细会从数据文件移除该笔及其变更记录（操作前自动备份）。</p>'
 
         else:  # about
             body = head \
@@ -6352,7 +7539,8 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                   + '类别、账户、成员、商家区分程序自带与自己添加，' \
                   + '恢复默认只改配置，不动历史记录。</p>'
 
-        self._send(page(title, "", body, tab="settings"))
+        self._send(page(title, "", body, tab="settings",
+                        ledger_html=_topbar_btn or None))
 
 
     # ---- 记一笔 / 改一笔 ----
@@ -6383,17 +7571,21 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
         cat_map = {k: sorted(v) for k, v in cat_map.items()}
         # 收入/转账/借贷：默认 ∪ 配置 ∪ 记录中该类型出现过的 cat2（有序去重，默认表在前）
         def _flat_cats(kind, types):
-            _base = DEFAULT_CATEGORIES.get(kind) or []
             _seen, _out = set(), []
-            for v in (list(_base if isinstance(_base, list) else [])
-                      + list(_cfg_cats.get(kind) or []) + sorted(_rec_cats(types)[1])):
+            for _d in (DEFAULT_CATEGORIES.get(kind), _cfg_cats.get(kind)):
+                for _subs in cat_dict(kind, _d).values():
+                    for v in _subs or []:
+                        if v and v not in _seen:
+                            _seen.add(v); _out.append(v)
+            for v in sorted(_rec_cats(types)[1]):
                 if v and v not in _seen:
-                    _seen.add(v)
-                    _out.append(v)
+                    _seen.add(v); _out.append(v)
             return _out
         inc_cats = _flat_cats("income", ("收入",))
-        tran_cats = [c for c in _flat_cats("transfer", ("转账",)) if c not in LOAN_TYPES]
-        loan_cats = list(LOAN_TYPES)  # 借贷是转账 cat1 细分，cat2 放人情/入伙等小类
+        tran_cats = cat_dict("transfer", _cfg_cats.get("transfer"))["转账"]
+        loan_cats = list(LOAN_TYPES)
+        inc_map = cat_dict("income", _cfg_cats.get("income"))
+        tran_map = cat_dict("transfer", _cfg_cats.get("transfer"))
         # 商家：按使用次数排（可搜索下拉的数据 + 常用商家 chips），只取已有商家记录
         merch_count = {}
         for x in recs:
@@ -6484,7 +7676,7 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 if _lc:
                     _defaults[_t][0] = _lc.get("cat1", "")
                     _defaults[_t][1] = _lc.get("cat2", "")
-        cat_js = ('<script>var CATDEFAULTS=' + json.dumps(_defaults, ensure_ascii=False) + ';var YSACCTS=' + json.dumps(sorted(a for a, g in CONFIG.get('account_groups', {}).items() if g == '应收应付'), ensure_ascii=False) + ';var INCCATS=' + json.dumps(inc_cats, ensure_ascii=False) + ';var TRANCATS=' + json.dumps(tran_cats, ensure_ascii=False) + ';var LOANCATS=' + json.dumps(loan_cats, ensure_ascii=False) + ';var CATMAP=' + json.dumps(cat_map, ensure_ascii=False) +
+        cat_js = ('<script>var CATDEFAULTS=' + json.dumps(_defaults, ensure_ascii=False) + ';var YSACCTS=' + json.dumps(sorted(a for a, g in CONFIG.get('account_groups', {}).items() if g == '应收应付'), ensure_ascii=False) + ';var INCCATS=' + json.dumps(inc_cats, ensure_ascii=False) + ';var TRANCATS=' + json.dumps(tran_cats, ensure_ascii=False) + ';var LOANCATS=' + json.dumps(loan_cats, ensure_ascii=False) + ';var INCMAP=' + json.dumps(inc_map, ensure_ascii=False) + ';var TRANMAP=' + json.dumps(tran_map, ensure_ascii=False) + ';var CATMAP=' + json.dumps(cat_map, ensure_ascii=False) +
                   ';var ALLCATS2=' + json.dumps(cats2, ensure_ascii=False) +
                   ';var MERCHANTS=' + json.dumps(merchants, ensure_ascii=False) +
                   ';var ACCTS=' + json.dumps(accts, ensure_ascii=False) +
@@ -6530,11 +7722,51 @@ function renderChipsForType(){
   if(ml&&ma)ml.innerHTML=ma;
   if(window.filterAcctChips)filterAcctChips();
 }
-function filterAcctChips(){var _t=document.getElementById("typeSel").value;var _isYS=(_t==="借入"||_t==="收款")?1:((_t==="借出"||_t==="还款")?2:0);var _target=(lastAcct&&lastAcct.id==="account2")?2:1;var _showYS=_isYS&&_target===_isYS;var yc=document.getElementById("ysChips"),nc=document.getElementById("normalChips");if(yc)yc.style.display=_showYS?"flex":"none";if(nc)nc.style.display=_showYS?"none":"flex";var t=document.getElementById("typeSel").value;var isYS=(t==="借入"||t==="收款")?1:((t==="借出"||t==="还款")?2:0);var target=(lastAcct&&lastAcct.id==="account2")?2:1;document.querySelectorAll("#acctChips .chip[data-v],#acctAllList .chip[data-v]").forEach(function(b){var v=b.getAttribute("data-v");var show=true;if(isYS&&target===isYS)show=YSACCTS.indexOf(v)!==-1;if(isYS&&target!==isYS)show=YSACCTS.indexOf(v)===-1;b.style.display=show?"":"none";});}
+function filterAcctChips(){var _t=document.getElementById("typeSel").value;var _isYS=(_t==="借入"||_t==="收款")?1:((_t==="借出"||_t==="还款")?2:0);var _target=(lastAcct&&lastAcct.id==="account2")?2:1;var _showYS=_isYS&&_target===_isYS;var yc=document.getElementById("ysChips"),nc=document.getElementById("normalChips");if(yc)yc.style.display=_showYS?"flex":"none";if(nc)nc.style.display=_showYS?"none":"flex";var t=document.getElementById("typeSel").value;var isYS=(t==="借入"||t==="收款")?1:((t==="借出"||t==="还款")?2:0);var target=(lastAcct&&lastAcct.id==="account2")?2:1;document.querySelectorAll("#acctChips .chip[data-v],#acctAllList .chip[data-v]").forEach(function(b){var v=b.getAttribute("data-v");var show=true;if(isYS&&target===isYS)show=YSACCTS.indexOf(v)!==-1;if(isYS&&target!==isYS)show=YSACCTS.indexOf(v)===-1;b.style.display=show?"":"none";});if(window.fitAcctChips)fitAcctChips();}
+// 手机模式：账户快捷胶囊某行右边空白超过行宽30%时，缩小该行和下一个胶囊的字号/内边距/徽标，把下一个塞进同一行；字号保底11px，缩太多（比例<0.78）就不塞，尾号不截断
+function fitAcctChips(){
+  [document.getElementById("ysChips"),document.getElementById("normalChips")].forEach(function(box){
+    if(!box)return;
+    var chips=Array.prototype.slice.call(box.querySelectorAll(".chip"));
+    chips.forEach(function(c){c.style.fontSize="";c.style.paddingLeft="";c.style.paddingRight="";var bd=c.querySelector(".abadge");if(bd){bd.style.width="";bd.style.height="";bd.style.fontSize="";bd.style.marginRight="";}});
+    if(window.innerWidth>599||box.style.display==="none")return;
+    var W=box.clientWidth;if(!W)return;
+    var gap=9;
+    for(var iter=0;iter<8;iter++){
+      var vis=chips.filter(function(c){return c.style.display!=="none"&&c.offsetWidth>0;});
+      if(vis.length<2)break;
+      var rows=[],cur=null,top=null;
+      vis.forEach(function(c){if(top===null||Math.abs(c.offsetTop-top)>4){cur=[];rows.push(cur);top=c.offsetTop;}cur.push(c);});
+      var did=false;
+      for(var r=0;r<rows.length-1;r++){
+        var row=rows[r],next=rows[r+1][0];
+        var rowW=row.reduce(function(sum,c){return sum+c.offsetWidth;},0)+gap*(row.length-1);
+        if((W-rowW)/W<=0.30)continue;
+        var scale=W/(rowW+gap+next.offsetWidth);
+        if(scale<0.78)continue;
+        var targets=row.concat([next]);
+        if(targets.every(function(c){return parseFloat(getComputedStyle(c).fontSize)<=11.1;}))continue;
+        targets.forEach(function(c){
+          var fs=parseFloat(getComputedStyle(c).fontSize);
+          c.style.fontSize=(Math.max(11,Math.floor(fs*scale*0.99*10)/10))+"px";
+          var pl=parseFloat(getComputedStyle(c).paddingLeft);
+          var npl=Math.max(7,Math.floor(pl*scale));
+          c.style.paddingLeft=npl+"px";c.style.paddingRight=npl+"px";
+          var bd=c.querySelector(".abadge");
+          if(bd){var nb=Math.max(16,Math.floor(parseFloat(getComputedStyle(bd).width)*scale));bd.style.width=nb+"px";bd.style.height=nb+"px";bd.style.fontSize=Math.max(9,Math.floor(11.5*scale))+"px";bd.style.marginRight="5px";}
+        });
+        did=true;break;
+      }
+      if(!did)break;
+    }
+  });
+}
+window.fitAcctChips=fitAcctChips;
+var _fitTimer=null;window.addEventListener("resize",function(){clearTimeout(_fitTimer);_fitTimer=setTimeout(fitAcctChips,120);});
 document.querySelectorAll(".field-tab").forEach(function(b){b.addEventListener("click",function(){setTimeout(renderChipsForType,50);});});
 // 日期选择：改用底部弹层，不依赖隐藏输入框的原生弹层（原生弹层锚到 0,0 左上角且选不中）
 var tsSheet=document.createElement("div");tsSheet.id="tsSheet";tsSheet.className="sheet";tsSheet.style.display="none";tsSheet.style.zIndex="120";
-tsSheet.innerHTML='<div class="sheet-box"><div class="sheet-head"><button type="button" id="tsSheetClose">∨</button><b>选择日期时间</b></div>'
+tsSheet.innerHTML='<div class="sheet-box"><div class="sheet-head"><b>选择日期时间</b></div>'
 +'<div style="padding:12px"><input type="date" id="tsDate" style="width:100%;font-size:16px">'
 +'<input type="time" id="tsTime" style="width:100%;font-size:16px;margin-top:8px">'
 +'<button type="button" id="tsOk" class="btn" style="width:100%;margin-top:14px">确定</button></div></div>';
@@ -6561,10 +7793,10 @@ var _mem=document.querySelector("select[name=member]");if(_mem)_mem.addEventList
 var _tag=document.getElementById("tags");if(_tag)_tag.addEventListener("input",function(){syncFieldBtn("标签",_tag.value);});
 var _attach=document.querySelector('input[name=attach]');if(_attach)_attach.addEventListener('change',function(){var n=_attach.files&&_attach.files.length||0;syncFieldBtn("附件",n?("附件 "+n):"");});
 document.querySelectorAll(".field-tab").forEach(function(b){b.addEventListener("click",function(){var f=b.getAttribute("data-f");document.getElementById("fieldCat").style.display=(f==="类别")?"":"none";document.getElementById("fieldAcct").style.display=(f==="账户"||f==="账户2")?"":"none";var _fa=document.getElementById("fieldAttach");if(_fa)_fa.style.display=(f==="附件")?"":"none";if(f==="账户2")lastAcct=document.getElementById("account2");if(f==="账户")lastAcct=document.getElementById("account");document.getElementById("fieldMore").style.display=(["成员","商家","标签","报销"].indexOf(f)!==-1)?"":"none";
-["fieldMember","fieldMerchant","merchantChipsWrap","fieldTags","tagsChipsWrap","fieldReimburse"].forEach(function(id){var el=document.getElementById(id);if(el)el.style.display="none";});
+["fieldMember","fieldMerchant","merchantChipsWrap","tagsChipsWrap","fieldReimburse"].forEach(function(id){var el=document.getElementById(id);if(el)el.style.display="none";});
 if(f==="成员")document.getElementById("fieldMember").style.display="";
 if(f==="商家"){document.getElementById("fieldMerchant").style.display="";document.getElementById("merchantChipsWrap").style.display="";}
-if(f==="标签"){document.getElementById("fieldTags").style.display="";document.getElementById("tagsChipsWrap").style.display="";}
+if(f==="标签"){document.getElementById("tagsChipsWrap").style.display="";}
 if(f==="报销")document.getElementById("fieldReimburse").style.display="";});});
 var rbc=document.getElementById("reimburseChips");
 if(rbc)rbc.addEventListener("click",function(e){var t=e.target.closest?e.target.closest(".chip"):e.target;
@@ -6578,69 +7810,95 @@ var asc=document.getElementById("acctSheetClose");if(asc)asc.addEventListener("c
 var asheet=document.getElementById("acctSheet");if(asheet)asheet.addEventListener("click",function(e){if(e.target===asheet)asheet.style.display="none";});
 document.querySelectorAll("input,textarea,select").forEach(function(el){el.addEventListener("focus",function(){setTimeout(function(){var _r=el.getBoundingClientRect();if(_r.top<0||_r.bottom>window.innerHeight)el.scrollIntoView({block:"center",behavior:"smooth"});},300);});});
         // 提交防丢：新增支出/收入若类别为空（误触保存条或没点中胶囊），自动回填该类型默认类别，避免静默丢类别
-(function(){function _guard(_f){if(!_f)return;_f.addEventListener("submit",function(){var _t=document.getElementById("typeSel").value;var _c2=document.getElementById("cat2");if(!_c2.value){var _d=CATDEFAULTS[_t]||[];if(["借入","借出","还款","收款"].indexOf(_t)!==-1){document.getElementById("cat1").value=_t;if(_c2.value===_t)_c2.value="";}else if(_t==="转账"){if(_d[1]&&(TRANCATS||[]).indexOf(_d[1])!==-1){document.getElementById("cat1").value=_d[0]||"";_c2.value=_d[1];}else{document.getElementById("cat1").value="";_c2.value=(TRANCATS&&TRANCATS[0])||"转账";}}else if(_d[1]){document.getElementById("cat1").value=_d[0]||"";_c2.value=_d[1];}}});}_guard(document.getElementById("addForm"));_guard(document.getElementById("editForm"));})();
+(function(){function _guard(_f){if(!_f)return;_f.addEventListener("submit",function(){if(window._defaultsCleared)return;var _t=document.getElementById("typeSel").value;var _c2=document.getElementById("cat2");if(!_c2.value){var _d=CATDEFAULTS[_t]||[];if(["借入","借出","还款","收款"].indexOf(_t)!==-1){document.getElementById("cat1").value=_t;_c2.value=_t;}else if(_t==="转账"){if(_d[1]&&(TRANCATS||[]).indexOf(_d[1])!==-1){document.getElementById("cat1").value=_d[0]||"";_c2.value=_d[1];}else{document.getElementById("cat1").value="转账";_c2.value=(TRANCATS&&TRANCATS[0])||"转账";}}else if(_d[1]){document.getElementById("cat1").value=_d[0]||"";_c2.value=_d[1];}}});}_guard(document.getElementById("addForm"));_guard(document.getElementById("editForm"));})();
         // 清空默认：把预填的类别、账户、成员、商家、标签、备注、利息都清空（金额也清空）
-var _cd=document.getElementById("clearDefaultsBtn");if(_cd)_cd.addEventListener("click",function(){document.getElementById("amount").value="";document.getElementById("cat1").value="";document.getElementById("cat2").value="";document.getElementById("account").value="";document.getElementById("account2").value="";var _ms=document.querySelector("select[name=member]");if(_ms)_ms.value="";var _mc=document.getElementById("memberChips");if(_mc)_mc.querySelectorAll(".chip").forEach(function(b){b.classList.remove("on");});syncFieldBtn("成员","");var _mer=document.getElementById("merchant");if(_mer){_mer.value="";syncFieldBtn("商家","");}var _tag=document.getElementById("tags");if(_tag){_tag.value="";syncFieldBtn("标签","");}var _note=document.querySelector("input[name=note]");if(_note){_note.value="";}syncFieldBtn("备注","");var _int=document.getElementById("interestIncluded");if(_int)_int.value="0";var _imb=document.getElementById("interestModeBtn");if(_imb)_imb.textContent="金额不含利息";var _iw=document.getElementById("interestWrap");if(_iw){var _inp=_iw.querySelector("input[name=interest]");if(_inp)_inp.style.display="none";}var _pb=document.getElementById("catPickBtn");if(_pb)_pb.textContent="选择类别";markChips(document.getElementById("cats1chips"),"");markChips(document.getElementById("cats2chips"),"");var _ab=document.getElementById("acctChips");if(_ab)markChips(_ab,"");});
+document.addEventListener("click",function(e){if(!e.target||e.target.id!=="clearDefaultsBtn")return;
+window._defaultsCleared=true;CATDEFAULTS={};if(typeof catByType!=="undefined")catByType={};
+var _amt=document.querySelector("input[name=amount]");if(_amt)_amt.value="";
+["cat1","cat2","account","account2","merchant","tags"].forEach(function(id){var el=document.getElementById(id);if(el)el.value="";});
+var _ms=document.querySelector("select[name=member]");if(_ms)_ms.value="";
+var _rs=document.querySelector("select[name=reimburse]");if(_rs)_rs.value="0";
+var _note=document.querySelector("input[name=note]");if(_note)_note.value="";
+var _int=document.getElementById("interestIncluded");if(_int)_int.value="0";
+var _imb=document.getElementById("interestModeBtn");if(_imb)_imb.textContent="利息";
+var _iw=document.getElementById("interestWrap");if(_iw){var _inp=_iw.querySelector("input[name=interest]");if(_inp){_inp.value="";_inp.style.display="none";}}
+if(typeof _intShown!=="undefined")_intShown=false;
+var _pb=document.getElementById("catPickBtn");if(_pb){_pb.textContent="选择类别";_pb.classList.remove("on");}
+["账户","账户2","成员","商家","标签"].forEach(function(f){syncFieldBtn(f,"");});
+var _rb=document.querySelector(".field-tab[data-f=报销]");if(_rb){_rb.textContent="非报销";_rb.classList.remove("on");}
+document.querySelectorAll(".cat-cell[data-c2],#acctChips .chip,#memberChips .chip,#merchantChips .chip,#tagsChips .chip").forEach(function(b){b.classList.remove("on");});
+var _rbc=document.getElementById("reimburseChips");if(_rbc)_rbc.querySelectorAll(".chip").forEach(function(b){b.classList.toggle("on",b.getAttribute("data-v")==="0");});
+if(window.renderChipsForType)renderChipsForType();});
 var imb=document.getElementById("interestModeBtn");var _intShown=false;if(imb)imb.addEventListener("click",function(){var w=document.getElementById("interestWrap");var inp=w.querySelector("input[name=interest]");if(!_intShown){_intShown=true;inp.style.display="";imb.textContent="金额不含利息";return;}var h=document.getElementById("interestIncluded");h.value=(h.value==="1")?"0":"1";imb.textContent=(h.value==="1")?"金额含利息":"金额不含利息";});
 var _pb=document.getElementById("catPickBtn");if(_pb&&document.getElementById("cat2").value)_pb.textContent=document.getElementById("cat2").value;
-document.querySelectorAll(".cat-cell[data-c2]").forEach(function(b){b.addEventListener("click",function(){if(_pb)_pb.textContent=b.getAttribute("data-c2");});});
 var sheet=document.createElement("div");sheet.id="catSheet";sheet.style.cssText="display:none;position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:100";
 sheet.innerHTML="<div style='position:absolute;left:0;right:0;bottom:0;max-height:75vh;background:var(--card,#fff);border-radius:16px 16px 0 0;padding:12px;overflow:auto'>"
-+"<div style='display:flex;justify-content:space-between;align-items:center'><button type='button' id='catSheetClose'>∨</button><b>选择类别</b><input id='catSearch' placeholder='搜索' style='width:40%'></div>"
-+"<div id='catTree'></div><div style='display:flex;justify-content:space-between;padding:10px 0'><a class='btn' href='/settings/cats'>＋ 添加类别</a><a class='btn' href='/settings/cats'>管理</a></div></div>";
++"<div style='display:flex;justify-content:space-between;align-items:center'><b>选择类别</b><input id='catSearch' placeholder='搜索' style='width:40%'><a class='btn' href='/settings/cats'>管理</a></div>"
++"<div id='catTree'></div></div>";
 document.body.appendChild(sheet);
+var _catGrp="";
 function renderTree(q){var t=document.getElementById("typeSel").value;var box=document.getElementById("catTree");var html="";
-var curC1=document.getElementById("cat1").value;
-function chipHTML(k,c){return "<button type='button' class='chip cat-sheet-chip' data-c1='"+escHtml(k||"")+"' data-c2='"+escHtml(c)+"'>"+escHtml(c||k)+"</button>";}
-if(t==="支出"){var grpKeys=Object.keys(CATMAP).filter(function(k){if(!q)return true;return (CATMAP[k]||[]).some(function(c){return c.indexOf(q)!==-1;})||k.indexOf(q)!==-1;});
-var openKey=q?null:curC1;
-html+="<div class='cat-grp-row'>"+grpKeys.map(function(k){var items=CATMAP[k]||[];if(q)items=items.filter(function(c){return c.indexOf(q)!==-1||k.indexOf(q)!==-1;});var open=(k===openKey)||!!q;return "<span class='cat-grp-block'><button type='button' class='cat-grp-tab"+(open?" on":"")+"' data-grp='"+escHtml(k)+"'>"+escHtml(k)+"</button><span class='chips cat-grp-body' data-panel='"+escHtml(k)+"'"+(open?"":" style='display:none'")+">"+items.map(function(c){return chipHTML(k,c);}).join("")+"</span></span>";}).join("")+"</div>";}
-else if(t==="收入"){INCCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
-else if(t==="转账"){TRANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML("",c);});}
-else{LOANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML(c,"");});TRANCATS.forEach(function(c){if(!q||c.indexOf(q)!==-1)html+=chipHTML(t,c);});}
+var curC1=document.getElementById("cat1").value,curC2=document.getElementById("cat2").value;
+function chipHTML(k,c){var on=(k===curC1&&c===curC2)?" on":"";return "<button type='button' class='chip cat-sheet-chip"+on+"' data-c1='"+escHtml(k||"")+"' data-c2='"+escHtml(c)+"'>"+escHtml(c||k)+"</button>";}
+var groups={};
+if(t==="支出")groups=CATMAP;
+else if(t==="收入")groups=INCMAP;
+else if(t==="转账"){groups={};groups["转账"]=TRANMAP["转账"]||TRANCATS;}
+else{["借入","借出","还款","收款"].forEach(function(k){groups[k]=TRANMAP[k]||[k];});}
+var keys=Object.keys(groups);
+if(keys.indexOf(_catGrp)===-1)_catGrp=(keys.indexOf(curC1)!==-1)?curC1:keys[0];
+var cols=Math.min(keys.length,6);
+html+="<div class='cat-top-grid' style='grid-template-columns:repeat("+cols+",1fr)'>"+keys.map(function(k){return "<button type='button' class='cat-grp-tab"+(k===_catGrp&&!q?" on":"")+"' data-grp='"+escHtml(k)+"'>"+escHtml(k)+"</button>";}).join("")+"</div>";
+if(q){var hits=[];keys.forEach(function(k){(groups[k]||[]).forEach(function(c){if(c.indexOf(q)!==-1||k.indexOf(q)!==-1)hits.push([k,c]);});});
+html+="<div class='cat-sub-title'>搜索结果</div><div class='chips cat-sub-box'>"+(hits.length?hits.map(function(h){return chipHTML(h[0],h[1]);}).join(""):"<span class='muted'>没有匹配类别</span>")+"</div>";}
+else{html+="<div class='cat-sub-title'>"+escHtml(_catGrp)+"小类</div><div class='chips cat-sub-box'>"+(groups[_catGrp]||[]).map(function(c){return chipHTML(_catGrp,c);}).join("")+"</div>";}
 box.innerHTML=html;
-box.querySelectorAll(".cat-grp-tab").forEach(function(el){el.addEventListener("click",function(){var key=el.getAttribute("data-grp");var panel=box.querySelector("[data-panel='"+key+"']");if(document.getElementById("catSearch").value.trim())return;var show=panel.style.display==="none";box.querySelectorAll(".cat-grp-tab.on").forEach(function(o){if(o!==el){o.classList.remove("on");var p2=box.querySelector("[data-panel='"+o.getAttribute("data-grp")+"']");if(p2)p2.style.display="none";}});panel.style.display=show?"":"none";el.classList.toggle("on",show);});});
-box.querySelectorAll("[data-c2]").forEach(function(el){el.addEventListener("click",function(){document.getElementById("cat1").value=el.getAttribute("data-c1");document.getElementById("cat2").value=el.getAttribute("data-c2");document.getElementById("catPickBtn").textContent=el.getAttribute("data-c2")||el.getAttribute("data-c1");
-if(["借入","借出","还款","收款"].indexOf(el.getAttribute("data-c1"))!==-1)setType(el.getAttribute("data-c1"));
-sheet.style.display="none";});});}
+box.querySelectorAll(".cat-grp-tab").forEach(function(el){el.addEventListener("click",function(){_catGrp=el.getAttribute("data-grp");var si=document.getElementById("catSearch");if(si)si.value="";renderTree("");});});
+box.querySelectorAll("[data-c2]").forEach(function(el){el.addEventListener("click",function(){var _c1=el.getAttribute("data-c1"),_c2=el.getAttribute("data-c2");
+if(["借入","借出","还款","收款"].indexOf(_c1)!==-1)setType(_c1);
+document.getElementById("cat1").value=_c1;document.getElementById("cat2").value=_c2;document.getElementById("catPickBtn").textContent=catBtnLabel(_c1,_c2);
+if(catByType[document.getElementById("typeSel").value])catByType[document.getElementById("typeSel").value][0]=_c1,catByType[document.getElementById("typeSel").value][1]=_c2;
+markCatCells();sheet.style.display="none";});});}
 document.getElementById("catPickBtn").addEventListener("click",function(){var fc=document.getElementById("fieldCat");if(fc.style.display!=="none"){sheet.style.display="block";renderTree("");}else{fc.style.display="";document.getElementById("fieldAcct").style.display="none";document.getElementById("fieldMore").style.display="none";}});
-var cab=document.getElementById("catAllBtn");if(cab)cab.addEventListener("click",function(){sheet.style.display="block";renderTree("");});
-document.getElementById("catSheetClose").addEventListener("click",function(){sheet.style.display="none";});
+document.querySelectorAll("#catAllBtn,.cat-all-btn").forEach(function(cab){cab.addEventListener("click",function(){sheet.style.display="block";renderTree("");});});
+var _csc=document.getElementById("catSheetClose");if(_csc)_csc.addEventListener("click",function(){sheet.style.display="none";});
 sheet.addEventListener("click",function(e){if(e.target===sheet)sheet.style.display="none";});
 document.addEventListener("input",function(e){if(e.target.id==="catSearch")renderTree(e.target.value.trim());});
 
-var loanTabs=document.getElementById("loanTabs");
 var catByType={};
+var lastLoanType=(["借入","借出","还款","收款"].indexOf(document.getElementById("typeSel").value)!==-1)?document.getElementById("typeSel").value:"借出";
+function catBtnLabel(c1,c2){if(["借入","借出","还款","收款"].indexOf(c1)!==-1&&c2&&c2!==c1)return c1+"·"+c2;return c2||c1||"选择类别";}
 var IS_EDIT=__IS_EDIT__;
 if(IS_EDIT){catByType[document.getElementById("typeSel").value]=[document.getElementById("cat1").value,document.getElementById("cat2").value,document.getElementById("account").value,document.getElementById("account2").value];}
-function focusAmount(){var a=document.querySelector('input[name=amount]');if(a){a.focus();}}
+function focusAmount(){var a=document.querySelector('input[name=amount]');if(a&&!(a.value&&parseFloat(a.value)!==0)){a.focus();}}
 function setType(t){var prev=document.getElementById("typeSel").value;
 catByType[prev]=[document.getElementById("cat1").value,document.getElementById("cat2").value,document.getElementById("account").value,document.getElementById("account2").value];
 document.getElementById("typeSel").value=t;
+if(["借入","借出","还款","收款"].indexOf(t)!==-1)lastLoanType=t;
 if(window.renderChipsForType)renderChipsForType();
-if(!catByType[t]&&CATDEFAULTS[t])catByType[t]=CATDEFAULTS[t].slice();if(["借入","借出","还款","收款"].indexOf(t)!==-1&&catByType[t]){catByType[t][0]=t;if(catByType[t][1]===t)catByType[t][1]="";}
-if(catByType[t]){if(catByType[t][2]){document.getElementById("account").value=catByType[t][2];syncFieldBtn("账户",catByType[t][2]);}if(catByType[t][3]){document.getElementById("account2").value=catByType[t][3];syncFieldBtn("账户2",catByType[t][3]);}document.getElementById("cat1").value=catByType[t][0];document.getElementById("cat2").value=catByType[t][1];var pb=document.getElementById("catPickBtn");if(pb)pb.textContent=catByType[t][1]||catByType[t][0]||"选择类别";}
+if(!catByType[t]&&CATDEFAULTS[t]&&!window._defaultsCleared)catByType[t]=CATDEFAULTS[t].slice();if(window._defaultsCleared&&!catByType[t]){document.getElementById("cat1").value="";document.getElementById("cat2").value="";document.getElementById("account").value="";document.getElementById("account2").value="";syncFieldBtn("账户","");syncFieldBtn("账户2","");var _pb3=document.getElementById("catPickBtn");if(_pb3){_pb3.textContent="选择类别";_pb3.classList.remove("on");}}if(["借入","借出","还款","收款"].indexOf(t)!==-1&&catByType[t]){catByType[t][0]=t;if(!catByType[t][1])catByType[t][1]=t;}
+if(catByType[t]){if(catByType[t][2]){document.getElementById("account").value=catByType[t][2];syncFieldBtn("账户",catByType[t][2]);}if(catByType[t][3]){document.getElementById("account2").value=catByType[t][3];syncFieldBtn("账户2",catByType[t][3]);}document.getElementById("cat1").value=catByType[t][0];document.getElementById("cat2").value=catByType[t][1];var pb=document.getElementById("catPickBtn");if(pb)pb.textContent=catBtnLabel(catByType[t][0],catByType[t][1]);}
 if(window._cat2Items!==undefined){var _cl=(t==="收入")?INCCATS:((t==="转账")?TRANCATS:((["借入","借出","还款","收款"].indexOf(t)!==-1)?TRANCATS:ALLCATS2));window._cat2Items=_cl.map(function(k){return [k,0];});}
 var rb=document.querySelector(".field-tab[data-f=报销]");if(rb)rb.style.display=(t==="支出")?"":"none";var b2=document.querySelector(".field-tab[data-f=账户2]");if(b2)b2.style.display=(t==="收入"||t==="支出")?"none":"";var ar=document.querySelector(".field-tab[data-f=→]");if(ar){ar.style.display=(t==="收入"||t==="支出")?"none":"";ar.textContent="→";}["成员","商家"].forEach(function(f){var b=document.querySelector(".field-tab[data-f="+f+"]");if(b)b.style.display=(f==="成员"||t==="收入"||t==="支出")?"":"none";});
 var iw=document.getElementById("interestWrap");if(iw)iw.style.display=(["借入","借出","还款","收款"].indexOf(t)!==-1)?"flex":"none";
 
 var aw=document.getElementById("acct2Wrap");var al=document.getElementById("acctLabel");if(al)al.textContent=(t==="收入")?"到账账户":(t==="支出")?"付款账户":(t==="转账"||t==="借出"||t==="还款")?"转出账户":"转入账户";var al2=document.querySelector("#acct2Wrap label");if(al2)al2.textContent=(t==="借入"||t==="收款")?"转出账户":"转入账户";if(aw)aw.style.display="none";
 var e=document.getElementById("catGridExp"),i=document.getElementById("catGridInc");
-if(e&&i){e.style.display=(t==="支出")?"flex":"none";i.style.display=(t==="收入")?"flex":"none";var cab2=document.getElementById("catAllBtn");if(cab2)cab2.style.display=(t==="支出"||t==="收入")?"":"none";var tr=document.getElementById("catGridTran");if(tr)tr.style.display=(t==="转账")?"flex":"none";var lo=document.getElementById("catGridLoan");if(lo)lo.style.display=(["借入","借出","还款","收款"].indexOf(t)!==-1)?"flex":"none";}focusAmount();}
-document.querySelectorAll(".type-tab:not(.loan-tab):not(.field-tab)").forEach(function(b){b.addEventListener("click",function(){
-document.querySelectorAll(".type-tab:not(.loan-tab):not(.field-tab)").forEach(function(x){x.classList.remove("on");});b.classList.add("on");
+if(e&&i){e.style.display=(t==="支出")?"flex":"none";i.style.display=(t==="收入")?"flex":"none";var tr=document.getElementById("catGridTran");if(tr)tr.style.display=(t==="转账")?"flex":"none";var lo=document.getElementById("catGridLoan");if(lo)lo.style.display=(["借入","借出","还款","收款"].indexOf(t)!==-1)?"flex":"none";}if(window.markCatCells)markCatCells();focusAmount();}
+document.querySelectorAll(".type-tab:not(.field-tab)").forEach(function(b){b.addEventListener("click",function(){
+document.querySelectorAll(".type-tab:not(.field-tab)").forEach(function(x){x.classList.remove("on");});b.classList.add("on");
 var t=b.getAttribute("data-t");
-if(t==="借贷"){loanTabs.style.display="flex";var cur=document.querySelector(".loan-tab.on");setType(cur?cur.getAttribute("data-t"):"借出");}
-else{loanTabs.style.display="none";setType(t);}});});
-document.querySelectorAll(".loan-tab").forEach(function(b){b.addEventListener("click",function(){
-document.querySelectorAll(".loan-tab").forEach(function(x){x.classList.remove("on");});b.classList.add("on");setType(b.getAttribute("data-t"));});});
-if(["借入","借出","还款","收款"].indexOf(document.getElementById("typeSel").value)!==-1)loanTabs.style.display="flex";
+setType(t==="借贷"?lastLoanType:t);});});
 setType(document.getElementById("typeSel").value);setTimeout(focusAmount,200);
 function markCatCells(){document.querySelectorAll(".cat-cell[data-c2]").forEach(function(b){b.classList.toggle("on",b.getAttribute("data-c2")===document.getElementById("cat2").value&&(b.getAttribute("data-c1")||"")===(document.getElementById("cat1").value||""));});}
 markCatCells();
 document.querySelectorAll(".cat-cell[data-c2]").forEach(function(b){b.addEventListener("click",function(){
-document.querySelectorAll(".cat-cell[data-c2]").forEach(function(x){x.classList.remove("on");});b.classList.add("on");
-c1.value=b.getAttribute("data-c1")||"";refreshCat2(false);c2.value=b.getAttribute("data-c2");renderCat2Chips();markCatCells();});});
+var _c1=b.getAttribute("data-c1")||"",_c2=b.getAttribute("data-c2");
+if(["借入","借出","还款","收款"].indexOf(_c1)!==-1&&document.getElementById("typeSel").value!==_c1)setType(_c1);
+c1.value=_c1;refreshCat2(false);c2.value=_c2;renderCat2Chips();
+var _pb2=document.getElementById("catPickBtn");if(_pb2)_pb2.textContent=catBtnLabel(_c1,_c2);
+if(catByType[document.getElementById("typeSel").value])catByType[document.getElementById("typeSel").value][0]=_c1,catByType[document.getElementById("typeSel").value][1]=_c2;
+markCatCells();});});
 """ + COMBO_JS + """
 makeCombo("cat1","cat1List",Object.keys(CATMAP).map(function(k){return [k,0];}),function(v){refreshCat2(true);});
 
@@ -6652,7 +7910,8 @@ var merchInput=document.getElementById("merchant"),merchBox=document.getElementB
 if(merchBox){merchBox.addEventListener("click",function(ev){var t=ev.target;if(t.classList&&t.classList.contains("chip")&&t.getAttribute("data-v")){merchInput.value=t.getAttribute("data-v");markChips(this,merchInput.value);syncFieldBtn("商家",merchInput.value);}});markChips(merchBox,merchInput.value);}
 // 标签 chips：点一下追加一个标签（已有的不再重复加）
 var tagsInput=document.getElementById("tags"),tagsBox=document.getElementById("tagsChips");
-if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.classList&&t.classList.contains("chip")){var v=t.getAttribute("data-v");var cur=tagsInput.value.split(/\\s+/).filter(Boolean);if(cur.indexOf(v)===-1){cur.push(v);tagsInput.value=cur.join(" ");syncFieldBtn("标签",tagsInput.value);}}});}
+function markTagChips(){if(!tagsBox)return;var cur=tagsInput.value.split(/\\s+/).filter(Boolean);tagsBox.querySelectorAll(".chip").forEach(function(b){b.classList.toggle("on",cur.indexOf(b.getAttribute("data-v"))!==-1);});}
+if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.classList&&t.classList.contains("chip")){var v=t.getAttribute("data-v");var cur=tagsInput.value.split(/\\s+/).filter(Boolean);var _i=cur.indexOf(v);if(_i===-1)cur.push(v);else cur.splice(_i,1);tagsInput.value=cur.join(" ");syncFieldBtn("标签",tagsInput.value);markTagChips();}});}
 // 保存条已改为静态排在表单末尾（不悬浮、不吸底），聚焦时无需隐藏
 </script>""")
         cat_js = cat_js.replace("__IS_EDIT__", "true" if r.get("uuid") else "false")
@@ -6676,14 +7935,14 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
         _top_inc = _quick("收入", 16)
         _on = lambda c1, c2: " on" if (c1, c2) == (r.get("cat1", ""), r.get("cat2", "")) else ""
         cat_grid_loan = '<div class="chips" id="catGridLoan" style="display:none">' + "".join(
-            f'<button type="button" class="chip cat-cell{_on(c, "")}" data-c1="{esc(c)}" data-c2="">{esc(c)}</button>'
-            for c in LOAN_TYPES) + '</div>'
+            f'<button type="button" class="chip cat-cell{_on(_g, c)}" data-c1="{esc(_g)}" data-c2="{esc(c)}">{esc(c if c == _g else _g + "·" + c)}</button>'
+            for _g in LOAN_TYPES for c in (tran_map.get(_g) or [_g])) + '<button type="button" class="chip cat-cell cat-all-btn">全部</button></div>'
         cat_grid_tran = '<div class="chips" id="catGridTran" style="display:none">' + "".join(
-            f'<button type="button" class="chip cat-cell{_on("", c)}" data-c1="" data-c2="{esc(c)}">{esc(c)}</button>'
-            for c in CONFIG.get("categories", {}).get("transfer", ["转账"])) + '</div>'
+            f'<button type="button" class="chip cat-cell{_on("转账", c)}" data-c1="转账" data-c2="{esc(c)}">{esc(c)}</button>'
+            for c in tran_cats) + '<button type="button" class="chip cat-cell cat-all-btn">全部</button></div>'
         cat_grid_inc = '<div class="chips" id="catGridInc" style="display:none">' + "".join(
             f'<button type="button" class="chip cat-cell{_on(c1, c2)}" data-c1="{esc(c1)}" data-c2="{esc(c2)}">{esc(c2)}</button>'
-            for (c1, c2), _ in _top_inc) + '</div>'
+            for (c1, c2), _ in _top_inc) + '<button type="button" class="chip cat-cell cat-all-btn">全部</button></div>'
         cat_grid = '<div class="chips" id="catGridExp">' + "".join(
             f'<button type="button" class="chip cat-cell{_on(c1, c2)}" data-c1="{esc(c1)}" data-c2="{esc(c2)}">{esc(c2)}</button>'
             for (c1, c2), _ in _top) + '<button type="button" class="chip cat-cell" id="catAllBtn">全部</button></div>'
@@ -6691,7 +7950,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
         merch_chips = "".join(f'<button type="button" class="chip" data-v="{esc(m)}">{esc(m)}</button>'
                               for m, _ in merchants[:7]) + '<button type="button" class="chip cat-cell" id="merchAllBtn">全部</button>'
         merch_sheet = ('<div id="merchSheet" class="sheet" style="display:none"><div class="sheet-box">'
-            '<div class="sheet-head"><button type="button" id="merchSheetClose">∨</button><b>选择商家</b>'
+            '<div class="sheet-head"><b>选择商家</b>'
             '<input id="merchSearch" placeholder="搜索"><a class="btn" href="/settings/merchants">管理</a></div><div class="chips" id="merchAllList">'
             + "".join(f'<button type="button" class="chip cat-cell" data-v="{esc(m)}">{esc(m)}</button>' for m, _ in merchants)
             + '</div></div></div>')
@@ -6699,7 +7958,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
         tags_chips = "".join(f'<button type="button" class="chip" data-v="{esc(t)}">{esc(t)}</button>'
                             for t in all_tags)
         # 账户分组：现金 / 银行卡 / 信用卡 / 花呗白条 / 其他，组内按使用次数排
-        acct_groups = ["现金", "信用卡", "投资账户", "储值卡", "固定资产", "应收应付"]
+        acct_groups = ACCOUNT_GROUPS
         grouped = {g: [] for g in acct_groups}
         for a, _ in accts:
             grouped[acct_group(a)].append(a)
@@ -6721,10 +7980,10 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 break
         acct_chips = ('<div class="chips" id="ysChips" style="display:none"></div>'
             '<div class="chips" id="normalChips"></div>'
-            + '<div id="acctSheet" class="sheet" style="display:none"><div class="sheet-box"><div class="sheet-head"><button type="button" id="acctSheetClose">∨</button><b>选择账户</b><input id="acctSearch" placeholder="搜索"></div><div id="acctAllList">' + "".join(
+            + '<div id="acctSheet" class="sheet" style="display:none"><div class="sheet-box"><div class="sheet-head"><b>选择账户</b><input id="acctSearch" placeholder="搜索"><a class="btn" href="/settings/accounts">管理</a></div><div id="acctAllList">' + "".join(
             f'<div class="acct-group"><div class="acct-group-name">{g}</div><div class="chips">'
             + "".join(f'<button type="button" class="chip" data-v="{esc(a)}">{acct_badge(a)}{esc(a)}</button>' for a in grouped[g])
-            + "</div></div>" for g in acct_groups if grouped[g]) + '</div><div class="sheet-foot"><a href="/settings/accounts">＋添加账户</a></div></div></div>')
+            + "</div></div>" for g in acct_groups if grouped[g]) + '</div></div></div>')
         dl = lambda name, vals: ('<datalist id="%s">%s</datalist>' %
                                  (name, "".join(f"<option>{esc(v)}</option>" for v in vals)))
         _sem = effective_type(r) if r.get("type") else "支出"
@@ -6756,12 +8015,9 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 '<div class="full"><div class="type-tabs">' + "".join(
                     f'<button type="button" class="type-tab{" on" if t == ("借贷" if _sem in LOAN_TYPES else _sem) else ""}" data-t="{t}">{t}</button>'
                     for t in ("收入","支出","转账","借贷")) + '</div>'
-                '<div class="type-tabs" id="loanTabs" style="display:none">' + "".join(
-                    f'<button type="button" class="type-tab loan-tab{" on" if t == _sem else ""}" data-t="{t}">{t}</button>'
-                    for t in ("借入","借出","还款","收款")) + '</div>'
                 '<select name="type" id="typeSel" style="display:none">' + topts + '</select></div>'
                 f'<div style="display:none"><label>日期时间</label><input type="datetime-local" id="tsInput" name="ts" value="{esc(ts)}" required></div>'
-                f'<div class="full amount-field" style="display:flex;align-items:center;gap:10px"><button type="button" id="catPickBtn" class="chip{" on" if (r.get("cat2") or _sem in LOAN_TYPES) else ""}" style="flex:0 0 auto">{esc(r.get("cat2") or (_sem if _sem in LOAN_TYPES else "选择类别"))}</button><div class="amount-wrap" style="flex:1"><span class="yen">¥</span>'
+                f'<div class="full amount-field" style="display:flex;align-items:center;gap:10px"><button type="button" id="catPickBtn" class="chip{" on" if (r.get("cat2") or _sem in LOAN_TYPES) else ""}" style="flex:0 0 auto">{esc((r.get("cat1") + "·" + r.get("cat2")) if (_sem in LOAN_TYPES and r.get("cat2") and r.get("cat2") != r.get("cat1")) else (r.get("cat2") or (_sem if _sem in LOAN_TYPES else "选择类别")))}</button><div class="amount-wrap" style="flex:1"><span class="yen">¥</span>'
                 f'<input type="number" step="0.01" inputmode="decimal" name="amount" value="{esc(r.get("amount", ""))}" placeholder="0.00" required></div></div>'
                 '<div class="full" id="interestWrap" style="display:none;align-items:center;gap:10px"><button type="button" id="interestModeBtn" class="chip" style="flex:0 0 auto;color:var(--ink)">利息</button>'
                 f'<input type="number" step="0.01" inputmode="decimal" name="interest" placeholder="利息" value="{esc(r.get("interest", "") if r.get("interest") is not None else "")}" style="display:none;flex:1"></div>'
@@ -6783,9 +8039,9 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 '<details class="card" id="fieldMore" open style="display:none"><summary style="display:none"></summary><div class="grid2">'
                 f'<div id="fieldMerchant" style="display:none"><label>商家</label><div class="combo"><input id="merchant" name="merchant" value="{esc(r.get("merchant", ""))}" autocomplete="off" placeholder="输入搜以前的商家，或直接填新的"><div class="combo-list" id="merchantList"></div></div></div>'
                 f'<div id="fieldMember" style="display:none"><select name="member" style="display:none">{mopts}</select><div class="chips" id="memberChips"></div>'
-                '<div id="memberSheet" class="sheet" style="display:none"><div class="sheet-box"><div class="sheet-head"><button type="button" id="memberSheetClose">∨</button><b>选择使用人</b><input id="memberSearch" placeholder="搜索"><a class="btn" href="/settings/members">管理</a></div><div class="chips" id="memberAllList"></div></div></div></div>'
+                '<div id="memberSheet" class="sheet" style="display:none"><div class="sheet-box"><div class="sheet-head"><b>选择使用人</b><input id="memberSearch" placeholder="搜索"><a class="btn" href="/settings/members">管理</a></div><div class="chips" id="memberAllList"></div></div></div></div>'
                 f'<div class="full" id="merchantChipsWrap" style="display:none"><div class="chips" id="merchantChips">{merch_chips}</div>{merch_sheet}</div>'
-                f'<div class="full" id="fieldTags" style="display:none"><label>标签（多个用空格隔开）</label><input id="tags" name="tags" value="{esc(" ".join(r.get("tags") or []))}" placeholder="比如：日常 旅游" autocomplete="off"></div>'
+                f'<input type="hidden" id="tags" name="tags" value="{esc(" ".join(r.get("tags") or []))}">'
                 f'<div class="full" id="tagsChipsWrap" style="display:none"><div class="chips" id="tagsChips">{tags_chips}</div></div>'
                 '</div>'
                 f'<div class="full" id="fieldReimburse" style="display:none"><div class="chips" id="reimburseChips">'
@@ -6835,9 +8091,9 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                 + self._form_fields(recs, pre) +
                 '<div class="form-row" id="fieldAttach" style="display:none"><label>附件</label>'
                 '<input type="file" name="attach" multiple accept="image/*,.pdf"></div>'
-                '<div class="form-actions">'
-                '<button type="button" id="clearDefaultsBtn" class="btn btn-ghost" style="width:auto;min-width:100px;margin-right:8px;padding:13px 18px">清空默认</button>'
-                '<button type="submit">保存</button></div></form>')
+                '<div class="form-actions" style="display:flex;gap:8px">'
+                '<button type="button" id="clearDefaultsBtn" class="btn btn-ghost" style="flex:1;width:auto;padding:13px 8px">清空默认</button>'
+                '<button type="submit" style="flex:2;width:auto">保存</button></div></form>')
         self._send(page("记退款" if _is_refund else "记一笔", "", body, tab="add",
                         ledger_html=ledger_select(recs, ledger, attrs=' form="addForm"')))
 
@@ -6860,6 +8116,7 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                     f'<div style="display:flex;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--line)">'
                     f'<span>{k}</span><span class="muted">{esc(v)}</span></div>' for k, v in rows if v) + '</div>'
                 + _render_attachments(r.get("attachments", []), detail=True)
+                + history_card(r, f"/record?id={uid}")
                 + f'<div class="form-actions" style="display:flex;gap:8px">'
                 f'<a class="btn btn-danger btn-sm" style="flex:1" href="/delete?id={uid}">删除</a>'
                 + (f'<a class="btn btn-ghost btn-sm" style="flex:1" href="/add?refund_of={uid}&ledger={quote(r["ledger"])}">退款</a>' if r["type"] == "支出" and not is_refund(r) else '')
@@ -6901,11 +8158,13 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
                  f'href="/delete?id={esc(uid)}">删除这笔</a>'
                  f'<a class="btn btn-ghost btn-sm" style="flex:1;text-align:center" '
                  f'href="/record?id={esc(uid)}">返回详情</a></div>') if not _is_copy else ""
+        # 复制：字段全预填原笔，日期改当前时间（ts 留空由表单填 now），保存走 /add 新建不改原笔
+        _form_r = dict(r, ts="") if _is_copy else r
         body = (f'<form method="post" action="{_act}" id="editForm" enctype="multipart/form-data">'
                 f'{_id_field}'
                 f'<input type="hidden" name="back" value="{esc(back)}">'
                 + extra
-                + self._form_fields(recs, r)
+                + self._form_fields(recs, _form_r)
                 + att
                 + ('' if _is_copy else '<div class="form-row"><label>新增附件</label>'
                 '<input type="file" name="attach" multiple accept="image/*,.pdf"></div>')
@@ -6929,22 +8188,44 @@ if(tagsBox){tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.c
         rows = [("类别", cat_label(r)), ("金额", f"{sign}¥{money(r['amount'])}"),
                 ("时间", r["ts"][:16]), ("账户", acct), ("账本", r["ledger"]),
                 ("商家", r.get("merchant", "")), ("备注", r.get("note", ""))]
-        body = ('<div class="card"><h3>删掉这笔？</h3>'
-                '<p class="muted">删除后进回收站，可在设置→回收站恢复。</p>'
-                + "".join(
-                    f'<div style="display:flex;justify-content:space-between;padding:10px 0;'
-                    f'border-bottom:1px solid var(--line)"><span>{k}</span>'
-                    f'<span class="muted">{esc(v)}</span></div>'
-                    for k, v in rows if v)
-                + '</div>'
-                f'<form method="post" action="/delete">'
-                f'<input type="hidden" name="id" value="{esc(uid)}">'
-f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
-                '<div class="form-actions" style="display:flex;gap:8px">'
-                f'<a class="btn btn-ghost btn-sm" style="flex:1" '
-                f'href="/record?id={esc(uid)}">取消</a>'
-                '<button type="submit" class="danger" style="flex:1">确认删除</button>'
-                '</div></form>')
+        # 报销款收入带 reimburse_of 关联时，删除前问是否把原支出恢复为待报销
+        linked = reimburse_linked(recs, r)
+        detail = "".join(
+            f'<div style="display:flex;justify-content:space-between;padding:10px 0;'
+            f'border-bottom:1px solid var(--line)"><span>{k}</span>'
+            f'<span class="muted">{esc(v)}</span></div>'
+            for k, v in rows if v)
+        if linked:
+            total = sum(dec(x["amount"]) for x in linked)
+            body = ('<div class="card"><h3>删掉这笔报销收入？</h3>'
+                    f'<p>删除这笔报销收入后，原来已报销的 {len(linked)} 笔支出'
+                    f'（合计 ¥{money(total)}）要恢复为待报销吗？'
+                    '不恢复的话，它们会保持已报销状态，待报销列表里不会再出现。</p>'
+                    '<p class="muted">删除后进回收站，可在设置→回收站恢复。</p>'
+                    + detail + '</div>'
+                    f'<form method="post" action="/delete">'
+                    f'<input type="hidden" name="id" value="{esc(uid)}">'
+                    f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
+                    '<div class="form-actions" style="display:flex;gap:8px;flex-wrap:wrap">'
+                    '<button type="submit" name="restore_reimburse" value="1" '
+                    'style="flex:1">恢复为待报销</button>'
+                    '<button type="submit" name="restore_reimburse" value="0" '
+                    'class="danger" style="flex:1">保持已报销</button>'
+                    f'<a class="btn btn-ghost btn-sm" style="flex:1" '
+                    f'href="/record?id={esc(uid)}">取消删除</a>'
+                    '</div></form>')
+        else:
+            body = ('<div class="card"><h3>删掉这笔？</h3>'
+                    '<p class="muted">删除后进回收站，可在设置→回收站恢复。</p>'
+                    + detail + '</div>'
+                    f'<form method="post" action="/delete">'
+                    f'<input type="hidden" name="id" value="{esc(uid)}">'
+                    f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
+                    '<div class="form-actions" style="display:flex;gap:8px">'
+                    f'<a class="btn btn-ghost btn-sm" style="flex:1" '
+                    f'href="/record?id={esc(uid)}">取消</a>'
+                    '<button type="submit" class="danger" style="flex:1">确认删除</button>'
+                    '</div></form>')
         self._send(page("删除确认", r["ledger"], body, tab="month"))
 
     def _delete_post(self, recs, get):
@@ -6956,6 +8237,14 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
         uid = get("id", "")
         r = next((x for x in recs if x["uuid"] == uid), None)
         if r:
+            # 选「恢复为待报销」：关联原支出 reimburse 2→1，再删收入；
+            # 选「保持已报销」只删收入。旧报销收入无关联，不受影响。
+            if get("restore_reimburse", "") == "1":
+                for x in reimburse_linked(recs, r):
+                    nr = dict(x)
+                    nr["reimburse"] = 1
+                    nr["updated_at"] = now_str()
+                    append_record(nr)
             tomb = dict(r)
             tomb["deleted"] = True
             tomb["updated_at"] = now_str()
@@ -7054,6 +8343,8 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
             self._bad_request("multipart 缺少 boundary")
         for _nm, _fn, _ct, body in _iter_multipart(raw, boundary):
             if _fn is not None:
+                if not _fn:
+                    continue  # 没选文件时浏览器发空文件名，不算上传
                 if not _safe_upload_name(_fn):
                     self._bad_request("上传文件名不合法")
                 return body
@@ -7076,6 +8367,8 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
         for nm, fn, ct, body in _iter_multipart(raw, boundary):
             if fn is None:
                 fields[nm] = body.decode("utf-8", errors="replace")
+            elif not fn:
+                continue  # 没选附件时浏览器发空文件名，跳过不报错
             elif not _safe_upload_name(fn):
                 self._bad_request("上传文件名不合法")
             elif len(body) > MAX_BODY:
@@ -7084,6 +8377,93 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 files.append({"name": nm, "filename": fn,
                               "content_type": ct, "bytes": body})
         return fields, files
+
+
+    def _confirm_action_page(self, u, form, get, recs, cid=""):
+        """破坏性操作的服务端确认页（GET /settings/confirm?cid=…）。
+        不能用 JS confirm()：APK 的 WebView 没接 onJsConfirm，
+        confirm() 直接返回 false 且不弹窗，点删除没反应。
+        第一次 POST 只暂存表单并跳到这里，确认后带 confirmed=1 提交才执行；
+        确认页是 GET，执行完按返回不会重提 POST（ERR_CACHE_MISS）。"""
+        act = get("action")
+        title, desc, btn = "确认操作", "确定要继续吗？", "确认"
+        back = u.path if u.path.startswith("/settings/") else "/settings"
+        try:
+            if act in ("delete_entity", "rename_entity", "migrate_entity"):
+                src = parse_entity(get("src", ""))
+                n = entity_count(recs, src)
+                back = "/settings/" + (ENTITY_SECTION.get(src["kind"]) or "other")
+                _hist = (f"修改会影响所有之前的历史数据：「{src['name']}」下有 {n} 笔历史记录，"
+                         f"会同时改掉这些记录（操作前自动备份）。" if n else "")
+                if act == "delete_entity":
+                    title, btn = "确认删除", "确认删除"
+                    if n and get("target") == "__empty__":
+                        desc = _hist + "将先留空再删除并放入回收站（可恢复），确定吗？"
+                    elif n:
+                        tgt = parse_entity(get("target", ""))
+                        desc = _hist + f"将先迁移到「{tgt['name']}」再删除并放入回收站（可恢复），确定吗？"
+                    else:
+                        desc = f"删除「{src['name']}」并放入回收站（可恢复），确定吗？"
+                elif act == "rename_entity":
+                    title, btn = "确认改名", "确认改名"
+                    desc = (_hist or f"「{src['name']}」下没有历史记录。") + \
+                        f"改名为「{get('new_name','').strip()}」，确定吗？"
+                else:
+                    tgt = parse_entity(get("target", ""))
+                    title, btn = "确认迁移", "确认迁移"
+                    desc = _hist + f"将把 {n} 笔历史记录从「{src['name']}」迁移到「{tgt['name']}」，确定吗？"
+                    back = get("return_to", "") if get("return_to", "").startswith("/settings/") else "/settings/migrate"
+            elif act == "delete_space":
+                sp = next((x for x in spaces_registry()["spaces"]
+                           if x["id"] == get("space_id")), None)
+                title, btn = "确认删除记账空间", "确认删除"
+                desc = f"删除记账空间「{sp['name'] if sp else ''}」？数据目录会移到备份区，不会真删。"
+                back = "/settings/spaces"
+            elif act == "trash_purge":
+                title, btn = "确认彻底删除", "确认彻底删除"
+                desc = "彻底删除回收站里这一项？恢复不了。"
+                back = "/settings/trash"
+            elif act == "record_purge":
+                title, btn = "确认彻底删除", "确认彻底删除"
+                desc = "彻底删除这笔记录？这笔的变更记录也会一起彻底删除，恢复不了（操作前自动备份）。"
+                back = "/settings/trash"
+            elif act == "record_restore":
+                title, btn = "确认恢复", "确认恢复"
+                _r = next((x for x in load_deleted_records()
+                           if x["uuid"] == get("record_id", "")), None)
+                _linked = reimburse_linked(recs, _r, status=1) if _r else []
+                _total = sum(dec(x["amount"]) for x in _linked)
+                desc = (f"恢复这笔报销收入后，原来待报销的 {len(_linked)} 笔支出"
+                        f"（合计 ¥{money(_total)}）会变回已报销，确定吗？")
+                back = "/settings/trash"
+            elif act == "restore_defaults":
+                title, btn = "恢复默认类别", "确认恢复"
+                desc = "恢复默认类别？只改类别配置，不动历史记录。"
+                back = "/settings/cats"
+            elif act == "clear_custom":
+                title, btn = "清除自加类别", "确认清除"
+                desc = "清除自加类别？只保留自带类别，不动历史记录。"
+                back = "/settings/cats"
+        except Exception:
+            pass
+        _pend = pending_confirm(cid)
+        if _pend is not None:
+            _pend["back"] = back
+        hidden = "".join(
+            f'<input type="hidden" name="{esc(k)}" value="{esc(v)}">'
+            for k, vals in form.items() if k not in ("confirm_token", "confirmed")
+            for v in vals)
+        body = ('<div class="card"><h3>' + esc(title) + '</h3>'
+                '<p class="muted">' + esc(desc) + '</p></div>'
+                f'<form method="post" action="{esc(u.path)}">{hidden}'
+                + (f'<input type="hidden" name="cid" value="{esc(cid)}">' if cid else "")
+                + f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
+                '<input type="hidden" name="confirmed" value="1">'
+                '<div class="form-actions" style="display:flex;gap:8px">'
+                f'<a class="btn btn-ghost btn-sm" style="flex:1" href="{esc(back)}">取消</a>'
+                f'<button type="submit" class="danger" style="flex:1">{esc(btn)}</button>'
+                '</div></form>')
+        self._send(page(title, "", body, tab="settings"))
 
     @_serialized
     def do_POST(self):
@@ -7120,10 +8500,124 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
         if u.path == "/delete":
             self._delete_post(recs, get)
             return
+        # 破坏性操作先走服务端确认页（JS confirm 在 APK WebView 里没反应）
+        # 回收站恢复报销收入且有关联待报销支出时，也先确认（会变回已报销）
+        _rb_restore = False
+        if get("action") == "record_restore" and get("confirmed") != "1":
+            _dr = next((x for x in load_deleted_records()
+                        if x["uuid"] == get("record_id", "")), None)
+            _rb_restore = bool(_dr and reimburse_linked(recs, _dr, status=1))
+        if (u.path == "/settings" or u.path.startswith("/settings/")) \
+                and (get("action") in ("delete_entity", "rename_entity",
+                                      "migrate_entity", "trash_purge",
+                                      "record_purge", "delete_space",
+                                      "restore_defaults", "clear_custom")
+                     or _rb_restore) \
+                and get("confirmed") != "1":
+            # PRG：暂存表单后 303 跳 GET 确认页，历史里不留 POST 页面，
+            # 执行完按返回不会重提 POST（WebView ERR_CACHE_MISS）
+            _cid = new_pending_confirm(u.path, form)
+            self._redirect("/settings/confirm?cid=" + quote(_cid))
+            return
+        if get("confirmed") == "1" and get("cid"):
+            _pend = pending_confirm(get("cid"))
+            if _pend is not None:
+                if _pend["done"]:
+                    self._redirect(_pend.get("back") or "/settings/trash")
+                    return
+                _pend["done"] = True
+        if (u.path == "/settings" or u.path.startswith("/settings/")) \
+                and get("action") == "history_restore":
+            _items = form.get("items", [])
+            _back = get("back", "/settings/history")
+            if not _back.startswith("/") or _back.startswith("//"):
+                _back = "/settings/history"
+            if not _items:
+                self._redirect(_back + ("&" if "?" in _back else "?")
+                               + "err=" + quote("请先勾选要恢复的变更记录"))
+                return
+            # 已提交缺失实体处理方式？
+            _resolutions = {}
+            _has_res = False
+            for _k in list(form):
+                if _k.startswith("res_key_"):
+                    _has_res = True
+                    _i = _k[len("res_key_"):]
+                    try:
+                        _ent = tuple(json.loads(get(_k)))
+                        _val = json.loads(get("res_val_" + _i, '["skip"]'))
+                    except ValueError:
+                        continue
+                    if _val and _val[0] == "use" and len(_val) == 5:
+                        _resolutions[_ent] = ("use", {"kind": _val[1],
+                            "cat_kind": _val[2], "parent": _val[3],
+                            "name": _val[4]})
+                    elif _val and _val[0] == "create":
+                        _resolutions[_ent] = ("create",)
+                    else:
+                        _resolutions[_ent] = ("skip",)
+            _plan, _missing = plan_history_restore(_items)
+            if _missing and not _has_res:
+                # 旧值实体已不存在：提示创建或选现有目标，不直接恢复
+                _rows_m = ""
+                for _i, _ent in enumerate(_missing):
+                    _kind, _ck, _parent, _name = _ent
+                    _label = entity_label({"kind": _kind, "cat_kind": _ck,
+                                           "parent": _parent, "name": _name})
+                    _opts_m = ""
+                    if not (_kind == "category" and _ck == "transfer1"):
+                        _opts_m += (f'<option value="{esc(json.dumps(["create"], ensure_ascii=False))}" selected>'
+                                    f'创建「{esc(_name)}」</option>')
+                    for _x in all_entities(recs, _kind):
+                        if _kind == "category" and _x["cat_kind"] != _ck:
+                            continue
+                        _v = json.dumps(["use", _kind, _x["cat_kind"],
+                                         _x["parent"], _x["name"]],
+                                        ensure_ascii=False)
+                        _opts_m += (f'<option value="{esc(_v)}">'
+                                    f'改用现有：{esc(entity_label(_x))}</option>')
+                    _opts_m += (f'<option value="{esc(json.dumps(["skip"], ensure_ascii=False))}">'
+                                '跳过这条，不恢复</option>')
+                    _rows_m += (
+                        f'<div class="hist-row"><div class="hm">'
+                        f'<b>{esc(_label)}</b> 已不存在'
+                        f'<input type="hidden" name="res_key_{_i}" '
+                        f'value="{esc(json.dumps(list(_ent), ensure_ascii=False))}">'
+                        f'<select name="res_val_{_i}" style="margin-top:6px">{_opts_m}</select>'
+                        '</div></div>')
+                _hidden_items = "".join(
+                    f'<input type="hidden" name="items" value="{esc(x)}">'
+                    for x in _items)
+                _body_m = ('<div class="subbar"><a class="back-btn" '
+                           'href="/settings/history">‹ 变更记录</a></div>'
+                           '<div class="card"><h3>要恢复的值已不存在</h3>'
+                           '<p class="muted">下面这些账户/类别/商家等已被删除或改名，'
+                           '不能直接恢复成不存在的值。请选择创建它、改用现有目标，'
+                           '或跳过这条。</p>' + _rows_m + '</div>'
+                           '<form method="post" action="/settings/history">'
+                           '<input type="hidden" name="action" value="history_restore">'
+                           f'<input type="hidden" name="back" value="{esc(_back)}">'
+                           + _hidden_items + _rows_m + '</div>'
+                           + '<div class="savebar"><button type="submit">按上面选择恢复</button></div></form>')
+                self._send(page("变更记录恢复", "", _body_m, tab="settings"))
+                return
+            try:
+                _applied, _changed, _skipped = apply_history_restore(
+                    _items, _resolutions)
+                _msg = f"已恢复 {_applied} 条变更（{_changed} 笔记录）"
+                if _skipped:
+                    _msg += f"，跳过 {_skipped} 条"
+                audit_log("history_restore", _msg)
+                self._redirect(_back + ("&" if "?" in _back else "?")
+                               + "msg=" + quote(_msg))
+            except Exception as _ex:
+                self._redirect(_back + ("&" if "?" in _back else "?")
+                               + "err=" + quote("恢复失败：" + str(_ex)))
+            return
         if (u.path == "/settings" or u.path.startswith("/settings/")) and get("action") in (
                 "add_entity", "rename_entity", "delete_entity", "migrate_entity",
                 "trash_restore", "trash_purge", "record_restore", "record_purge",
-                "toggle_ledger_hidden", "update_account",
+                "toggle_ledger_hidden", "update_account", "toggle_account_flags",
                 "add_space", "rename_space", "delete_space", "switch_space", "merge_space",
                 "save_sync", "sync_now", "test_sync", "save_sync_spaces", "sync_all",
                 "restore_conflict", "toggle_sync",
@@ -7299,10 +8793,28 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                     _msg = (f"已隐藏账本「{get('name', '')}」，账本选择里不再显示"
                             if _now_hidden else f"已取消隐藏账本「{get('name', '')}」")
                     _back = "/settings/ledgers"
+                elif _act == "toggle_account_flags":
+                    _nm = get("name", "")
+                    for _key, _on in (("hidden_accounts", get("hide") == "1"),
+                                      ("ignore_balance", get("ignore") == "1")):
+                        _lst = [x for x in _cfg_list(_key) if x != _nm]
+                        if _on:
+                            _lst.append(_nm)
+                        CONFIG[_key] = _lst
+                    save_config()
+                    _msg = f"已保存账户「{_nm}」的设置"
+                    _back = "/settings/accounts?edit=" + quote(encode_entity(
+                        "account", _nm, "", ""))
+                    self._redirect(_back + "&msg=" + quote(_msg))
+                    return
                 elif _act == "update_account":
+                    # 开关不在这个表单里（已提到改名上方单独保存），传 None 保留原状态
+                    _has_flags = "hide" in form or "ignore" in form
                     update_account_settings(
-                        get("name", ""), get("group", ""), get("hide") == "1",
-                        get("ignore") == "1", get("statement_day", ""),
+                        get("name", ""), get("group", ""),
+                        (get("hide") == "1") if _has_flags else None,
+                        (get("ignore") == "1") if _has_flags else None,
+                        get("statement_day", ""),
                         get("due_day", ""), get("due_day_mode", "fixed"),
                         get("credit_limit", ""), get("annual_fee", ""),
                         get("fee_mode", ""), get("fee_need", ""), get("fee_month", "") or get("fee_due_ym", ""))
@@ -7316,7 +8828,7 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                     _tgt = parse_entity(get("target", ""))
                     _n = migrate_entity(recs, _src, _tgt)
                     _msg = f"已把 {_n} 笔记录从「{_src['name']}」迁移到「{_tgt['name']}」"
-                    _back = "/settings/migrate"
+                    _back = get("return_to", "") if get("return_to", "").startswith("/settings/") else "/settings/migrate"
                 elif _act == "trash_restore":
                     _e = restore_trash(get("trash_id", ""))
                     _msg = f"已恢复「{_e['name']}」"
@@ -7350,8 +8862,9 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                         _kept["expense"][_k] = [x for x in _subs
                                                  if x in DEFAULT_CATEGORIES["expense"][_k]]
                 for _kind in ("income", "transfer"):
-                    _kept[_kind] = [x for x in _cur.get(_kind, [])
-                                    if x in DEFAULT_CATEGORIES[_kind]]
+                    _kept[_kind] = {g: [x for x in subs
+                                        if x in DEFAULT_CATEGORIES[_kind].get(g, [])]
+                                    for g, subs in cat_dict(_kind, _cur.get(_kind)).items()}
                 CONFIG["categories"] = _kept
             CONFIG["default_member"] = DEFAULT_MEMBERS[0]
             globals()["DEFAULT_MEMBER"] = DEFAULT_MEMBERS[0]
@@ -7371,10 +8884,30 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                     {h for h in form.get("ignore", []) if h in valid}
                     | {h for h in CONFIG.get("ignore_balance", []) if h not in valid})
             _cats = CONFIG.setdefault("categories", {})
-            for _key, _field in (("income", "income_cats"), ("transfer", "transfer_cats")):
-                _vals = [x.strip() for x in get(_field, "").splitlines() if x.strip()]
-                if _vals:
-                    _cats[_key] = _vals
+            def _parse_cat_txt(_txt):
+                _out = {}
+                for _line in (_txt or "").splitlines():
+                    _line = _line.strip()
+                    if not _line:
+                        continue
+                    for _sep in ("：", ":"):
+                        if _sep in _line:
+                            _k, _rest = _line.split(_sep, 1)
+                            break
+                    else:
+                        _k, _rest = _line, ""
+                    _subs = [x.strip() for x in re.split(r"[、,，\s]+", _rest) if x.strip()]
+                    if _k.strip():
+                        _out[_k.strip()] = _subs
+                return _out
+            if get("income_cats", "").strip():
+                # 收入大类可改：整表原样保存（新增/改名大类都生效）
+                _cats["income"] = _parse_cat_txt(get("income_cats", ""))
+            if get("transfer_cats", "").strip():
+                _parsed = _parse_cat_txt(get("transfer_cats", ""))
+                # 转账大类固定：只取固定大类下的小类，改名/新增大类一律还原
+                _cats["transfer"] = cat_dict("transfer", {g: _parsed.get(g, [])
+                                              for g in FIXED_CAT1["transfer"]})
             _exp = {}
             for _line in get("expense_cats", "").splitlines():
                 _line = _line.strip()
@@ -7435,7 +8968,7 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 "ts": ts,
                 "ledger": ledger,
                 "type": "收入",
-                "cat1": "",
+                "cat1": "往来收入",
                 "cat2": "报销款",
                 "amount": amt,
                 "interest": None,
@@ -7446,6 +8979,8 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 "note": note,
                 "member": DEFAULT_MEMBER,
                 "reimburse": True,
+                # 关联原支出：删除这笔报销收入时可提示恢复为待报销
+                "reimburse_of": [x["uuid"] for x in sel],
                 "source": "manual",
                 "updated_at": now_str(),
                 "deleted": False,
@@ -7508,21 +9043,26 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
             "member": _g("member", DEFAULT_MEMBER),
             "reimburse": int(_g("reimburse", "0") or 0),
             "refund_of": _rf_of,
+            # 编辑报销收入保留原支出关联（复制走 /add，old 为空不带关联）
+            "reimburse_of": old.get("reimburse_of") if old else None,
             "source": old.get("source", "manual") if old else "manual",
             "updated_at": now_str(),
             "deleted": False,
         }
         # 借贷并入转账：表单语义类型借入/借出/还款/收款落库为 type=转账+cat1
         normalize_record_type(rec)
-        # 类别兜底：cat2 为空补默认子类；借贷 cat2 是细分小类，允许留空
-        if not rec.get("cat2") and effective_type(rec) not in LOAN_TYPES:
+        # 类别兜底：cat2 为空补默认小类（小类必填，借贷默认同名）
+        if not rec.get("cat2"):
             _tc = CONFIG.get("categories", {})
             _t = rec.get("type")
-            if _t == "转账":
-                rec["cat1"] = ""
-                rec["cat2"] = ((_tc.get("transfer") or DEFAULT_CATEGORIES["transfer"])[0])
+            if effective_type(rec) in LOAN_TYPES:
+                rec["cat2"] = effective_type(rec)
+            elif _t == "转账":
+                rec["cat1"] = "转账"
+                rec["cat2"] = (cat_dict("transfer", _tc.get("transfer"))["转账"] or ["转账"])[0]
             elif _t == "收入":
-                rec["cat2"] = ((_tc.get("income") or DEFAULT_CATEGORIES["income"])[0])
+                rec["cat2"] = "其他收入"
+                rec["cat1"] = income_group(rec["cat2"])
             elif _t == "支出":
                 # 支出取默认大类下的第一个小类；大类也空则补一个兜底大类
                 _big = next(iter((_tc.get("expense") or DEFAULT_CATEGORIES["expense"])), "其他")
@@ -7555,7 +9095,7 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
             append_record({
                 "uuid": str(_uuid.uuid4()), "ts": rec["ts"], "ledger": rec["ledger"],
                 "type": "支出" if _is_exp else "收入",
-                "cat1": "投资" if _is_exp else "", "cat2": "利息支出" if _is_exp else "利息",
+                "cat1": "投资" if _is_exp else "投资收入", "cat2": "利息支出" if _is_exp else "利息",
                 "amount": rec["interest"], "interest": None,
                 "account": rec["account"], "account2": None, "merchant": "",
                 "tags": [], "note": f"{effective_type(rec)}利息", "member": rec["member"],
