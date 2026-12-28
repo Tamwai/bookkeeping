@@ -11,9 +11,11 @@
          用户要在系统设置里手动打开（App 里有按钮跳转）。手机端路径可以用英文，
          与电脑端不同也没关系，App 里可以自己选。 -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- SharedPreferences 里存的是本机记账目录，备份/恢复到别的设备会指向错误路径，
+         数据本身在外部记账文件夹、不随应用备份，因此关闭应用备份 -->
     <application
         android:name="com.chaquo.python.android.PyApplication"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@android:drawable/ic_menu_edit"
         android:label="记账"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"

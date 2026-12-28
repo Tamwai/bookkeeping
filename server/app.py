@@ -42,7 +42,7 @@ if getattr(sys, "frozen", False) and os.environ.get("BOOKKEEP_EXTERNAL") != "0" 
 import zipfile
 from datetime import date, datetime, timedelta
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -75,14 +75,73 @@ def fnum(v):
 
 
 def strict_amount(v, label="金额"):
-    """表单金额严格校验：非法/NaN/Inf/超范围一律拒绝，不静默按 0 落库。"""
+    """表单金额严格校验：非法/NaN/Inf/超范围一律拒绝，不静默按 0 落库。
+    支持四则算式（如 36.9+12.9、100÷3），安全解析求值不用 eval。"""
+    txt = str(v).strip().replace("×", "*").replace("÷", "/").replace("−", "-")
     try:
-        d = Decimal(str(v))
+        d = Decimal(txt)
     except (InvalidOperation, ValueError, TypeError):
-        raise ValueError(f"{label}不是合法数字：{v}")
+        d = _eval_amount_expr(txt, label, v)
     if not d.is_finite() or abs(d) > Decimal("1e12"):
         raise ValueError(f"{label}超出允许范围：{v}")
     return d.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def _eval_amount_expr(txt, label, orig):
+    """递归下降解析 + - * / 括号一元负号，Decimal 计算；非法抛 ValueError。"""
+    import re as _re
+    toks = _re.findall(r"\d+(?:\.\d*)?|\.\d+|[+\-*/()]", txt)
+    if not toks or "".join(toks) != txt.replace(" ", ""):
+        raise ValueError(f"{label}不是合法数字：{orig}")
+    pos = [0]
+
+    def peek():
+        return toks[pos[0]] if pos[0] < len(toks) else None
+
+    def take():
+        t = peek(); pos[0] += 1; return t
+
+    def parse_expr():
+        val = parse_term()
+        while peek() in ("+", "-"):
+            op = take(); rhs = parse_term()
+            val = val + rhs if op == "+" else val - rhs
+        return val
+
+    def parse_term():
+        val = parse_factor()
+        while peek() in ("*", "/"):
+            op = take(); rhs = parse_factor()
+            if op == "*":
+                val = val * rhs
+            else:
+                if rhs == 0:
+                    raise ValueError(f"{label}算式除数为 0：{orig}")
+                val = val / rhs
+        return val
+
+    def parse_factor():
+        t = take()
+        if t is None:
+            raise ValueError(f"{label}算式不完整：{orig}")
+        if t == "-":
+            return -parse_factor()
+        if t == "+":
+            return parse_factor()
+        if t == "(":
+            val = parse_expr()
+            if take() != ")":
+                raise ValueError(f"{label}算式括号不配对：{orig}")
+            return val
+        try:
+            return Decimal(t)
+        except InvalidOperation:
+            raise ValueError(f"{label}不是合法数字：{orig}")
+
+    out = parse_expr()
+    if pos[0] != len(toks):
+        raise ValueError(f"{label}算式不合法：{orig}")
+    return out
 
 
 # 破坏性操作的一次性确认 token：页面渲染时签发，提交后立即消费，重放/伪造直接拒绝
@@ -296,6 +355,17 @@ CONFIG_PATH = _migrate_default_space()
 
 with open(CONFIG_PATH, encoding="utf-8") as f:
     CONFIG = json.load(f)
+# 配置三方合并基准：上次读/写磁盘时的快照与文件戳。同步软件把新 config
+# 送进来后，旧内存整份写回会把新配置冲掉（类别被带回就是这么来的）。
+import copy as _copy_mod
+_CFG_BASE = _copy_mod.deepcopy(CONFIG)
+def _cfg_stamp_of(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+_CFG_STAMP = _cfg_stamp_of(CONFIG_PATH)
 
 DATA_FILE = os.environ.get("BOOKKEEP_DATA") or CONFIG.get("data_file", "records.jsonl")
 if not os.path.isabs(DATA_FILE):
@@ -316,11 +386,11 @@ SEMANTIC_TYPES = ["支出", "收入", "转账", "借入", "借出", "还款", "�
 # 转账大类固定（不可改名删除，只能改小类）；支出/收入大类可新增改名删除
 INCOME_GROUPS = {
     "工作收入": ["工资薪水", "奖金", "兼职外快", "福利补贴"],
-    "经营收入": ["营业收入", "销售款"],
-    "投资收入": ["利息", "股票", "基金", "分红", "租金"],
-    "往来收入": ["应收款", "报销款", "公积金"],
+    "往来收入": ["报销款", "公积金", "应收款"],
     "人情收入": ["红包", "礼金"],
-    "其他收入": ["退款返款", "漏记款", "赔付款", "其他收入"],
+    "投资收入": ["租金", "利息", "分红", "基金", "股票", "余额宝", "理财产品", "证券期货", "外汇", "贵金属"],
+    "经营收入": ["营业收入"],
+    "其他收入": ["赔付款", "生活费", "回收款", "其他收入", "退款返款", "漏记款"],
 }
 INCOME_CAT1 = {sub: grp for grp, subs in INCOME_GROUPS.items() for sub in subs}
 TRANSFER_GROUPS = ["转账", "借入", "借出", "还款", "收款"]
@@ -517,6 +587,8 @@ def load_space(space_id):
     ACCT_GROUP_MAP = CONFIG.setdefault("account_groups", {})
     CURRENT_SPACE_ID = space_id
     CURRENT_SPACE_NAME = entry["name"]
+    globals()["_CFG_BASE"] = _copy_mod.deepcopy(CONFIG)
+    globals()["_CFG_STAMP"] = _cfg_stamp_of(CONFIG_PATH)
     if "_state" in globals():
         _state.update(mtime=None, size=None, by_uuid={}, records=[], bad_lines=0)
     return entry
@@ -1036,13 +1108,13 @@ def _img_viewer_html():
     """附件大图查看器：双指捏合 / 双击 / ＋－按钮缩放，放大后拖动平移，点关闭或 Esc 退出。"""
     return """<div id="bkImgViewer" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.92);touch-action:none;overflow:hidden">
 <div style="position:absolute;top:calc(env(safe-area-inset-top,0px) + 10px);right:12px;display:flex;gap:8px;z-index:2">
-<button type="button" onclick="bkImgZoom(1.4)" style="width:44px;height:44px;border-radius:50%;border:0;font-size:22px;background:rgba(255,255,255,.9)">＋</button>
-<button type="button" onclick="bkImgZoom(1/1.4)" style="width:44px;height:44px;border-radius:50%;border:0;font-size:22px;background:rgba(255,255,255,.9)">－</button>
-<button type="button" onclick="bkImgReset()" style="height:44px;padding:0 14px;border-radius:22px;border:0;font-size:14px;background:rgba(255,255,255,.9)">还原</button>
-<button type="button" onclick="bkCloseImg()" style="width:44px;height:44px;border-radius:50%;border:0;font-size:20px;background:rgba(255,255,255,.9)">✕</button>
+<button type="button" onclick="bkImgZoom(1.4)" style="display:flex;align-items:center;justify-content:center;padding:0;line-height:1;min-height:44px;width:44px;height:44px;border-radius:50%;font-size:22px;background:rgba(17,17,17,.55);color:#fff;border:1px solid rgba(255,255,255,.45);box-shadow:0 2px 10px rgba(0,0,0,.35)">＋</button>
+<button type="button" onclick="bkImgZoom(1/1.4)" style="display:flex;align-items:center;justify-content:center;padding:0;line-height:1;min-height:44px;width:44px;height:44px;border-radius:50%;font-size:22px;background:rgba(17,17,17,.55);color:#fff;border:1px solid rgba(255,255,255,.45);box-shadow:0 2px 10px rgba(0,0,0,.35)">－</button>
+<button type="button" onclick="bkImgReset()" style="display:flex;align-items:center;justify-content:center;line-height:1;min-height:44px;height:44px;padding:0 14px;border-radius:22px;font-size:14px;background:rgba(17,17,17,.55);color:#fff;border:1px solid rgba(255,255,255,.45);box-shadow:0 2px 10px rgba(0,0,0,.35)">还原</button>
+<button type="button" onclick="bkCloseImg()" style="display:flex;align-items:center;justify-content:center;padding:0;line-height:1;min-height:44px;width:44px;height:44px;border-radius:50%;font-size:20px;background:rgba(17,17,17,.55);color:#fff;border:1px solid rgba(255,255,255,.45);box-shadow:0 2px 10px rgba(0,0,0,.35)">✕</button>
 </div>
 <img id="bkImgBig" alt="附件大图" draggable="false" style="position:absolute;left:50%;top:50%;max-width:100vw;max-height:100vh;transform-origin:center;user-select:none;-webkit-user-select:none">
-<div style="position:absolute;left:0;right:0;bottom:calc(env(safe-area-inset-bottom,0px) + 12px);text-align:center;color:rgba(255,255,255,.75);font-size:13px;pointer-events:none">双指缩放 · 双击放大/还原 · 拖动查看</div>
+<div style="position:absolute;left:0;right:0;bottom:calc(env(safe-area-inset-bottom,0px) + 12px);text-align:center;color:#fff;font-size:13px;pointer-events:none"><span style="background:rgba(17,17,17,.55);padding:6px 14px;border-radius:999px;border:1px solid rgba(255,255,255,.35)">双指缩放 · 双击放大/还原 · 拖动查看</span></div>
 </div>
 <script>
 (function(){
@@ -1105,7 +1177,7 @@ def _render_attachments(att_list, detail=True, with_remove=False):
                          f'<img src="/attach/{quote(a)}" '
                          f'style="max-width:80px;max-height:80px;border-radius:6px;border:1px solid var(--line)">')
             if with_remove:
-                parts.append(f'<label style="font-size:12px"><input type="checkbox" name="remove_att" value="{esc(a)}"> 删除</label>')
+                parts.append(f'<label style="display:inline-flex;align-items:center;gap:4px;margin:0;font-size:13px;color:var(--red)"><input type="checkbox" name="remove_att" value="{esc(a)}"> 删除</label>')
             parts.append('</div>')
         for a in others:
             _size = os.path.getsize(_attach_path(a))
@@ -1113,7 +1185,7 @@ def _render_attachments(att_list, detail=True, with_remove=False):
                          f'<a href="/attach/{quote(a)}" target="_blank" style="font-size:13px">'
                          f'📎 {esc(a.split("_", 2)[-1] if "_" in a else a)} ({_size // 1024}KB)</a>')
             if with_remove:
-                parts.append(f'<label style="font-size:12px"><input type="checkbox" name="remove_att" value="{esc(a)}"> 删除</label>')
+                parts.append(f'<label style="display:inline-flex;align-items:center;gap:4px;margin:0;font-size:13px;color:var(--red)"><input type="checkbox" name="remove_att" value="{esc(a)}"> 删除</label>')
             parts.append('</div>')
     parts.append('</div>')
     return "".join(parts)
@@ -1128,7 +1200,7 @@ def _attach_add_block():
             '<input type="file" name="attach" multiple accept="image/*,.pdf" style="display:none">'
             '</label>'
             '<div><div style="font-weight:600">添加附件</div>'
-            '<div class="attach-sel-list" id="attachSelList">图片或 PDF，可多选</div></div>'
+            '<div class="attach-sel-list" id="attachSelList">图片或 PDF，可多选；桌面可把文件直接拖进页面</div></div>'
             '</div></div>')
 
 
@@ -1315,9 +1387,125 @@ def settings_accounts(recs):
     return [a for a in names if a not in DELETED_ACCOUNTS]
 
 
+def account_balances(recs, end=None):
+    """全部账本账户余额（账户跨账本共用）。end 为 date 时只算该日及以前的记录，
+    供统计页算期初/期末净资产；口径与账户页一致：支出减、退款加、收入加、
+    转账/借出/收款/还款 account->account2，借入 account 是债权人
+    （backfill-db 的专用现金3 相反），利息已拆独立行不重复扣。"""
+    bal = {}
+    _end = end.isoformat() if end else None
+    for r in recs:
+        if _end and (r.get("ts") or "")[:10] > _end:
+            continue
+        amt = dec(r["amount"])
+        a = r.get("account") or ""
+        a2 = r.get("account2") or ""
+        t = effective_type(r)
+        if t == "支出":
+            if a:
+                bal[a] = bal.get(a, ZERO) + (amt if is_refund(r) else -amt)
+        elif t == "收入":
+            if a:
+                bal[a] = bal.get(a, ZERO) + amt
+        elif t in ("转账", "借出", "收款", "还款"):
+            if a:
+                bal[a] = bal.get(a, ZERO) - amt
+            if a2:
+                bal[a2] = bal.get(a2, ZERO) + amt
+        elif t == "借入":
+            if r.get("source") == "backfill-db" and a == "专用现金3":
+                bal[a] = bal.get(a, ZERO) + amt
+                if a2:
+                    bal[a2] = bal.get(a2, ZERO) - amt
+            else:
+                if a2:
+                    bal[a2] = bal.get(a2, ZERO) + amt
+                if a:
+                    bal[a] = bal.get(a, ZERO) - amt
+    return bal
+
+
+def net_assets(recs, end=None):
+    """净资产（口径同账户页）：计入账户（去掉已删除与 ignore_balance 名单）
+    余额正负分开算总资产/总负债，待报销计入资产。end 为 date 时算该日
+    末的净资产（待报销只算该日及以前发生、现在仍待报销的）。"""
+    bal = account_balances(recs, end)
+    ignore = set(CONFIG.get("ignore_balance", []))
+    counted = [bal.get(a, ZERO) for a in settings_accounts(recs) if a not in ignore]
+    _end = end.isoformat() if end else None
+    pend_total = sum(dec(r["amount"]) for r in recs
+                     if r["type"] == "支出" and reimburse_status(r) == 1
+                     and (not _end or (r.get("ts") or "")[:10] <= _end))
+    total_assets = sum((b for b in counted if b > 0), ZERO) + pend_total
+    total_liab = -sum((b for b in counted if b < 0), ZERO)
+    return {"bal": bal, "pend": pend_total, "assets": total_assets,
+            "liab": total_liab, "net": total_assets - total_liab}
+
+
+def _cfg_apply_diff(base, cur, disk):
+    """三方合并：把 base->cur 的改动叠到 disk 上，其余以 disk 为准。
+    dict 逐键递归；list/标量整项取 cur（改动方意图）；cur 删掉的键在 disk 删。"""
+    if isinstance(base, dict) and isinstance(cur, dict) and isinstance(disk, dict):
+        out = dict(disk)
+        for k in base:
+            if k not in cur:
+                out.pop(k, None)
+        for k, v in cur.items():
+            if k not in base or base[k] != v:
+                out[k] = _cfg_apply_diff(base.get(k), v, disk.get(k))
+        return out
+    return _copy_mod.deepcopy(cur)
+
+
+def _cfg_refresh_derived():
+    globals()["LEDGERS"] = CONFIG.setdefault("ledgers", ["日常账本"])
+    globals()["HISTORICAL_LEDGERS"] = CONFIG.get("historical_ledgers", [])
+    globals()["STMT_DAY"] = {k: int(v) for k, v in CONFIG.get("statement_day", {}).items()}
+    globals()["DEFAULT_MEMBER"] = CONFIG.get("default_member", "")
+    globals()["DELETED_ACCOUNTS"] = set(CONFIG.get("deleted_accounts", []))
+    globals()["ACCT_GROUP_MAP"] = CONFIG.setdefault("account_groups", {})
+
+
+def maybe_reload_config():
+    """磁盘 config 被同步软件更新过就重读进内存（不用重启应用）。
+    只在请求开始、还没做任何改动时调用，所以直接以磁盘为准。"""
+    global _CFG_BASE, _CFG_STAMP
+    stamp = _cfg_stamp_of(CONFIG_PATH)
+    if stamp is None or stamp == _CFG_STAMP:
+        return
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            disk = json.load(f)
+    except (OSError, ValueError):
+        return
+    if not isinstance(disk, dict):
+        return
+    CONFIG.clear()
+    CONFIG.update(disk)
+    _cfg_refresh_derived()
+    _CFG_BASE = _copy_mod.deepcopy(CONFIG)
+    _CFG_STAMP = stamp
+
+
 def save_config():
-    """把 CONFIG 原子写回 config.json（保留其他键，fsync + os.replace）。"""
+    """把 CONFIG 写回 config.json。写前若磁盘已被同步更新，三方合并：
+    以磁盘最新版为底，只叠本次改动，旧内存不整份覆盖新文件。"""
+    global _CFG_BASE, _CFG_STAMP
+    stamp = _cfg_stamp_of(CONFIG_PATH)
+    if stamp is not None and stamp != _CFG_STAMP:
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                disk = json.load(f)
+        except (OSError, ValueError):
+            disk = None
+        if isinstance(disk, dict):
+            merged = _cfg_apply_diff(_CFG_BASE, CONFIG, disk)
+            CONFIG.clear()
+            CONFIG.update(merged)
+            _cfg_refresh_derived()
     _atomic_json_write(CONFIG_PATH, CONFIG)
+    _CFG_BASE = _copy_mod.deepcopy(CONFIG)
+    _CFG_STAMP = _cfg_stamp_of(CONFIG_PATH)
 
 
 # 账户分组映射在 config.json 的 account_groups 里（个人账户名不进代码库）
@@ -1345,14 +1533,16 @@ def acct_group(a):
 # ===== 程序自带默认数据（与用户自加区分；恢复默认/清除自加只动配置，不动历史记录）=====
 DEFAULT_CATEGORIES = {
     "expense": {
-        "餐饮": ["早餐", "午餐", "晚餐", "饮料水果", "零食", "买菜原料"],
-        "交通": ["打车", "公交", "地铁", "加油", "停车费"],
-        "购物": ["家居百货", "电子数码", "衣服鞋帽", "购物其他"],
-        "居住": ["房租", "水电燃气", "物业", "维修"],
-        "娱乐": ["电影", "游戏", "旅游", "运动"],
-        "医疗": ["药品", "看病", "体检"],
-        "人情": ["红包礼金", "请客送礼"],
-        "其他": ["利息支出", "保险费", "税费手续费", "漏记款", "其他支出"],
+        "餐饮": ["早餐", "午餐", "晚餐", "夜宵", "零食", "饮料水果", "买菜原料", "油盐酱醋", "餐饮其他"],
+        "交通": ["打车", "公交", "加油", "停车费", "地铁", "火车", "长途汽车", "飞机", "自行车", "签证费", "船舶", "保养维修", "过路过桥", "罚款赔偿", "车款车贷", "车险", "驾照费用", "交通其他"],
+        "购物": ["服饰鞋包", "家居百货", "宝宝用品", "化妆护肤", "烟酒", "电子数码", "文具玩具", "报刊书籍", "珠宝首饰", "家具家纺", "保健用品", "电器", "摄影文印", "购物其他"],
+        "娱乐": ["物品租赁", "酒店旅馆", "旅游度假", "电影", "网游电玩", "麻将棋牌", "洗浴足浴", "运动健身", "花鸟宠物", "聚会玩乐", "茶酒咖啡", "卡拉OK", "歌舞演出", "电视", "娱乐其他"],
+        "医教": ["学校住宿", "学费", "医疗药品", "挂号门诊", "养生保健", "住院费", "养老院", "学杂教材", "培训考试", "幼儿教育", "家教补习", "出国留学", "助学贷款", "医教其他"],
+        "居家": ["维修", "手机电话", "水电燃气", "生活费", "美发美容", "住宿房租", "材料建材", "房款房贷", "快递邮政", "电脑宽带", "家政服务", "物业", "税费手续费", "保险费", "消费贷款", "婚庆摄影", "漏记款", "生活其他"],
+        "投资": ["利息支出", "保险", "出资", "基金", "股票", "余额宝", "理财产品", "投资贷款", "银行存款", "证券期货", "外汇", "贵金属", "收藏品", "投资其他"],
+        "人情": ["礼金红包", "物品", "孝敬", "请客", "给予", "代付款", "慈善捐款", "人情其他"],
+        "生意": ["进货采购", "人工支出", "材料辅料", "办公费用", "交通运输", "工程付款", "运营费", "会务费", "营销广告", "店面租金", "注册登记", "生意其他"],
+        "装修": ["家电", "家装建材", "家具", "厨房卫浴", "五金电子", "人工费", "配饰", "灯具照明"],
     },
     "income": {k: list(v) for k, v in INCOME_GROUPS.items()},
     "transfer": {"转账": ["转账", "投资", "赎回", "存钱", "取钱"],
@@ -1360,9 +1550,9 @@ DEFAULT_CATEGORIES = {
                  "还款": ["还款"], "收款": ["收款"]},
 }
 DEFAULT_ACCOUNTS = ["现金", "银行卡", "信用卡", "支付宝", "微信", "公积金"]
-DEFAULT_MEMBERS = ["自己", "家庭公共"]
+DEFAULT_MEMBERS = ["自己", "家庭公共", "父母", "亲戚", "朋友"]
 DEFAULT_MERCHANTS = []
-DEFAULT_TAGS = ["日常", "旅游"]
+DEFAULT_TAGS = ["日常", "婚嫁", "旅游", "装修", "公司", "房产"]
 
 def _src_badge(is_builtin):
     return ('<span class="src-badge builtin">自带</span>' if is_builtin
@@ -1487,7 +1677,7 @@ def load_records(force=False):
 # ===== 变更记录（history）：所有字段变更标准化记录，可单条/批量恢复 =====
 HISTORY_FIELDS = ("ts", "ledger", "type", "cat1", "cat2", "amount", "interest",
                   "account", "account2", "merchant", "tags", "note", "member",
-                  "reimburse", "refund_of", "reimburse_of", "interest_of",
+                  "reimburse", "refund_of", "reimburse_of", "interest_of", "principal_of",
                   "attachments", "source", "deleted")
 HISTORY_LABELS = {"ts": "时间", "ledger": "账本", "type": "类型", "cat1": "大类",
                   "cat2": "小类", "amount": "金额", "interest": "利息",
@@ -1495,6 +1685,7 @@ HISTORY_LABELS = {"ts": "时间", "ledger": "账本", "type": "类型", "cat1": 
                   "tags": "标签", "note": "备注", "member": "使用人",
                   "reimburse": "报销", "refund_of": "退款关联",
                   "reimburse_of": "报销关联", "interest_of": "利息关联主记录",
+                  "principal_of": "关联本金",
                   "attachments": "附件",
                   "source": "来源", "deleted": "状态"}
 
@@ -1544,9 +1735,26 @@ def _hist_diff(old, new, at=None):
     return out
 
 
+def _history_cutoff(*recs):
+    """历史变更明细清理标记：清理时刻之前的条目同步合并时不再带回。"""
+    vals = [str(r.get("history_cleared_at") or "") for r in recs if r]
+    return max(vals) if vals else ""
+
+
+def _filter_cleared_history(hist, cutoff):
+    if not cutoff:
+        return hist
+    return [e for e in hist if str(e.get("at") or "") > cutoff]
+
+
 def _attach_history(rec, prev):
-    """给新版本挂 history：合并旧版与自带 history，再补本次字段变更。"""
-    base = merge_history((prev or {}).get("history"), rec.get("history"))
+    """给新版本挂 history：合并旧版与自带 history，再补本次字段变更。
+    已清理的历史明细（history_cleared_at 之前）不再带回。"""
+    _cut = _history_cutoff(prev, rec)
+    if _cut:
+        rec["history_cleared_at"] = _cut
+    base = _filter_cleared_history(
+        merge_history((prev or {}).get("history"), rec.get("history")), _cut)
     if prev is None:
         if not any(e.get("event") == "create" for e in base):
             base.append({"at": _hist_now(),
@@ -1699,14 +1907,22 @@ def merge_records(incoming, source="", force_conflicts=False):
             local[u] = r
             stats["deleted" if r.get("deleted") else "added"] += 1
             continue
-        _merged_hist = merge_history(cur.get("history"), r.get("history"))
+        _cut = _history_cutoff(cur, r)
+        _merged_hist = _filter_cleared_history(
+            merge_history(cur.get("history"), r.get("history")), _cut)
         if _same_record(cur, r) or _same_record(
-                {k: v for k, v in cur.items() if k != "history"},
-                {k: v for k, v in r.items() if k != "history"}):
+                {k: v for k, v in cur.items()
+                 if k not in ("history", "history_cleared_at")},
+                {k: v for k, v in r.items()
+                 if k not in ("history", "history_cleared_at")}):
             # 内容相同只差 history：把两边变更记录并起来留存
-            if _merged_hist != (cur.get("history") or []):
+            # （已清理的历史明细按 history_cleared_at 过滤，不带回）
+            if _merged_hist != (cur.get("history") or []) or \
+                    (_cut and cur.get("history_cleared_at") != _cut):
                 _keep = dict(cur)
                 _keep["history"] = _merged_hist
+                if _cut:
+                    _keep["history_cleared_at"] = _cut
                 winners.append(_keep)
                 local[u] = _keep
             stats["ignored"] += 1
@@ -1715,18 +1931,23 @@ def merge_records(incoming, source="", force_conflicts=False):
             winner, loser = r, cur
             # 同步合并 history：两边变更记录取并集，胜者相对败者的字段
             # 变更若没记过（旧版本设备改的）补记一条
-            winner["history"] = merge_history(
+            winner["history"] = _filter_cleared_history(merge_history(
                 _merged_hist,
                 _hist_diff(loser, winner,
-                           at=winner.get("updated_at") or now_str()))
+                           at=winner.get("updated_at") or now_str())), _cut)
+            if _cut:
+                winner["history_cleared_at"] = _cut
             winners.append(r)
             local[u] = r
             stats["deleted" if r.get("deleted") else "updated"] += 1
         else:
             winner, loser = cur, r
-            if _merged_hist != (cur.get("history") or []):
+            if _merged_hist != (cur.get("history") or []) or \
+                    (_cut and cur.get("history_cleared_at") != _cut):
                 _keep = dict(cur)
                 _keep["history"] = _merged_hist
+                if _cut:
+                    _keep["history_cleared_at"] = _cut
                 winners.append(_keep)
                 local[u] = _keep
             stats["ignored"] += 1
@@ -2448,6 +2669,10 @@ def sort_accounts(names, recs):
     out.sort(key=lambda a: -abs(bal.get(a, ZERO)))
     out.sort(key=lambda a: last.get(a, ""), reverse=True)
     out.sort(key=lambda a: 0 if abs(bal.get(a, ZERO)) >= EPS else 1)
+    # 手动拖拽顺序（设置→账户拖动，2026-12-24）优先：排过的按手动序在前
+    _ord = [a for a in CONFIG.get("account_order", []) if a in out]
+    if _ord:
+        out = _ord + [a for a in out if a not in _ord]
     return out
 
 # ---------------- xlsx 导出（标准库 zipfile 手写最小 Open XML） ----------------
@@ -2570,6 +2795,10 @@ def entity_search_href(e):
 
 
 def entity_label(e):
+    if e["kind"] == "member" and not e["name"]:
+        return "成员：未填写"
+    if e["kind"] == "category" and e["cat_kind"] == "income" and not e["name"]:
+        return "收入：未分类"
     if e["kind"] == "category":
         if e["cat_kind"].endswith("2"):
             _t = {"expense2": "支出", "income2": "收入", "transfer2": "转账"}.get(e["cat_kind"], "")
@@ -2623,6 +2852,36 @@ def _cat_entities(recs):
             if r.get("cat2"):
                 add("transfer2", grp, r["cat2"])
     return out
+
+
+def orphan_cats(recs):
+    """不在类别表里的记录类别：[(kind, 大类, 小类, 笔数, 金额)]。
+    删类别/恢复默认/清除自加只改配置，记录类别还在，就会落到这里。"""
+    cfg = CONFIG.get("categories", {}) or {}
+    tables = {}
+    for kind in ("expense", "income", "transfer"):
+        d = cfg.get(kind) if kind == "expense" else cat_dict(kind, cfg.get(kind))
+        tables[kind] = {g: set(subs or []) for g, subs in (d or {}).items()}
+    agg = {}
+    for r in recs:
+        t = r.get("type")
+        if t == "支出":
+            kind, big, sub = "expense", r.get("cat1") or "", r.get("cat2") or ""
+        elif t == "收入":
+            kind, sub = "income", r.get("cat2") or ""
+            big = income_group(sub, r.get("cat1") or "")
+        elif t == "转账":
+            kind, sub = "transfer", r.get("cat2") or ""
+            big = r.get("cat1") if (r.get("cat1") or "") in TRANSFER_GROUPS else "转账"
+        else:
+            continue
+        if sub in tables[kind].get(big, set()):
+            continue
+        a = agg.setdefault((kind, big, sub), [0, 0.0])
+        a[0] += 1
+        a[1] += float(r.get("amount") or 0)
+    return sorted(((k, b, s, n, amt) for (k, b, s), (n, amt) in agg.items()),
+                  key=lambda x: (x[0], x[1], -x[3]))
 
 
 def all_entities(recs, kind):
@@ -3364,16 +3623,25 @@ def apply_history_restore(items, resolutions=None, mode="old"):
 
 
 EXPORT_HEADERS = ["日期", "账本", "类型", "大类", "小类", "金额", "利息", "账户", "账户2",
-                  "商家", "标签", "备注", "使用人", "报销", "退款原支出", "利息关联主记录"]
+                  "商家", "标签", "备注", "使用人", "报销", "退款原支出", "利息关联主记录",
+                  "关联本金", "记录ID"]
 
 
 def record_to_row(r, by_uuid=None):
     _rf = ""
     _iof = ""
-    if r.get("interest_of") and by_uuid:
-        _o = by_uuid.get(r["interest_of"])
+    if r.get("interest_of"):
+        _o = by_uuid.get(r["interest_of"]) if by_uuid else None
+        # 带主记录 ID：导出后人工可按 ID 对清哪笔利息挂哪笔本金
         _iof = (f"{_o['ts'][:10]} {effective_type(_o)} ¥{money(_o['amount'])}"
-                if _o else "原借贷记录已迁移/删除")
+                f"（{r['interest_of']}）"
+                if _o else f"原借贷记录已迁移/删除（{r['interest_of']}）")
+    _pof = ""
+    if r.get("principal_of"):
+        _po = by_uuid.get(r["principal_of"]) if by_uuid else None
+        _pof = (f"{_po['ts'][:10]} {effective_type(_po)} ¥{money(_po['amount'])}"
+                f"（{r['principal_of']}）"
+                if _po else f"原借贷本金已迁移/删除（{r['principal_of']}）")
     if r.get("refund_of") and by_uuid:
         _o = by_uuid.get(r["refund_of"])
         if _o:
@@ -3384,7 +3652,7 @@ def record_to_row(r, by_uuid=None):
             r.get("account", ""), r.get("account2") or "", r.get("merchant", ""),
             " ".join(r.get("tags") or ""),
             r.get("note", ""), r.get("member", ""),
-            reimburse_label(r), _rf, _iof]
+            reimburse_label(r), _rf, _iof, _pof, r.get("uuid", "")]
 
 
 # ---------------- 页面 ----------------
@@ -3475,7 +3743,7 @@ input, select, textarea { font-size: 16px; padding: 11px 12px; margin: 4px 0; wi
        border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--ink); }
 input:focus, select:focus, textarea:focus { outline: none; border-color: var(--primary);
        box-shadow: 0 0 0 3px var(--tab-active-bg); }
-input[type="checkbox"] { accent-color: var(--primary); }
+input[type="checkbox"] { width:20px; height:20px; padding:0; margin:0; flex:none; vertical-align:middle; accent-color: var(--primary); }
 label { display: block; margin-top: 12px; font-weight: 600; font-size: 14px; color: var(--ink); }
 button, .btn { background: var(--primary); color: #fff; border: none; padding: 11px 20px;
                font-size: 16px; border-radius: 10px; cursor: pointer; text-decoration: none;
@@ -3587,7 +3855,8 @@ a.small:hover { text-decoration: underline; }
 .acct-row { display: flex; gap: 12px; align-items: center; background: var(--card);
        border: 1px solid var(--line); border-radius: var(--radius); padding: 13px 15px;
        margin: 9px 0; box-shadow: var(--shadow); text-decoration: none; color: var(--ink); }
-.acct-row:hover { border-color: var(--primary); }
+/* 悬停只变底色：分组卡里行只有上边框，改边框色会变成一条主题色横线（2026-12-23 用户截图） */
+.acct-row:hover { background: rgba(120,130,145,.08); }
 .acct-row .dot { width: 38px; height: 38px; border-radius: 50%; flex: none; display: flex;
        align-items: center; justify-content: center; color: #fff; font-size: 15px; font-weight: 700; }
 .acct-row .mid { flex: 1; min-width: 0; }
@@ -3669,7 +3938,36 @@ label{font-size:13px;color:var(--muted)}
 .cat-cell{border:1.5px solid var(--line);background:var(--card);color:var(--ink);border-radius:999px}
 .cat-cell.on{background:var(--primary);color:#fff;border-color:var(--primary)}
 #catPickBtn{background:var(--primary);color:#fff;border-color:var(--primary)}
-.sheet{position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:50}.sheet-box{position:absolute;left:0;right:0;bottom:0;background:var(--card);color:var(--ink);border-radius:16px 16px 0 0;max-height:70vh;overflow:auto;padding:12px}.sheet-head{display:flex;align-items:center;gap:10px}.sheet-head input{flex:1}
+.sheet{position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:50}.sheet-box{position:absolute;left:0;right:0;bottom:0;background:var(--card);color:var(--ink);border-radius:16px 16px 0 0;max-height:70vh;overflow:auto;padding:12px}.sheet-head{display:flex;align-items:center;gap:8px;min-height:40px;margin-bottom:6px}.sheet-head b{font-size:15px;white-space:nowrap}.sheet-head input{flex:1;height:34px;min-height:0;padding:5px 10px;font-size:14px}.sheet-head .btn{padding:5px 12px;min-height:32px;font-size:13px;line-height:1.3;white-space:nowrap}
+/* 日期弹层：一屏放下，确定/取消底部常驻，任何高度都看得见 */
+.ts-box{max-height:94dvh;display:flex;flex-direction:column;overflow:hidden;padding:10px 14px 0}
+.ts-box .sheet-head{min-height:30px;margin-bottom:2px}
+.ts-scroll{overflow-y:auto;min-height:0;padding:0 2px}
+.ts-foot{position:sticky;bottom:0;display:flex;gap:10px;margin:8px -14px 0;padding:10px 14px calc(10px + env(safe-area-inset-bottom));background:var(--card);border-top:1px solid var(--line)}
+.ts-foot .btn{min-height:44px;font-size:15px}
+#tsSheet .chip{min-height:32px;padding:5px 12px;font-size:13.5px}
+.ts-day{height:34px!important;font-size:14.5px!important}
+/* 时分滚轮：两列上下滑、吸附居中、选中行主题色高亮、上下渐隐 */
+.ts-wheels{display:flex;align-items:center;justify-content:center;gap:4px;margin:4px 0 2px}
+.ts-wheel-wrap{position:relative;width:88px}
+.ts-wheel{height:96px;overflow-y:auto;scroll-snap-type:y mandatory;scrollbar-width:none;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;cursor:grab;-webkit-mask-image:linear-gradient(transparent,#000 32%,#000 68%,transparent);mask-image:linear-gradient(transparent,#000 32%,#000 68%,transparent)}
+.ts-wheel::-webkit-scrollbar{display:none}
+.ts-wheel:active{cursor:grabbing}
+.ts-wheel-list{padding:32px 0}
+.ts-wheel-item{height:32px;line-height:32px;text-align:center;font-size:16.5px;color:var(--muted);scroll-snap-align:center;cursor:pointer;user-select:none;-webkit-user-select:none}
+.ts-wheel-item.on{color:var(--primary);font-weight:700;font-size:19px}
+.ts-wheel-band{position:absolute;left:2px;right:2px;top:32px;height:32px;border-top:1px solid var(--line);border-bottom:1px solid var(--line);background:var(--tab-active-bg,rgba(128,128,128,.08));border-radius:8px;pointer-events:none}
+@media (max-height:700px){
+  .ts-day{height:29px!important;font-size:13.5px!important}
+  .ts-wheel{height:84px}
+  .ts-wheel-list{padding:28px 0}
+  .ts-wheel-item{height:28px;line-height:28px;font-size:15px}
+  .ts-wheel-item.on{font-size:17px}
+  .ts-wheel-band{top:28px;height:28px}
+  #tsSheet .chip{min-height:28px;padding:3px 10px;font-size:13px}
+  .ts-foot .btn{min-height:40px}
+  .ts-box .sheet-head{min-height:26px}
+}
 #merchantChips .chip,#tagsChips .chip{border:1.5px solid var(--line);background:var(--card);color:var(--ink);border-radius:999px}#merchantChips .chip.on,#tagsChips .chip.on{background:var(--primary);color:#fff}
 .field-tab[data-f="→"]{border:none;background:none}
 
@@ -3783,6 +4081,7 @@ button,.btn{border-radius:999px;padding:11px 22px;min-height:46px}
 .detail-btn-mobile{display:none!important}
 @media (max-width:599px){.detail-btn-wide{display:none!important}.detail-btn-mobile{display:inline-flex!important}}
 .top-actions{display:flex;gap:8px;margin-bottom:12px}
+.export-actions .btn{display:flex;align-items:center;justify-content:center;text-align:center;padding:10px 6px;min-height:52px;font-size:15px;line-height:1.35}
 .top-actions .btn{flex:1}
 .btn-danger{background:var(--card);color:var(--red);border:1.5px solid var(--red)}
 .btn-danger:hover{background:var(--card);opacity:.85}
@@ -3852,14 +4151,26 @@ h2{font-size:16px;margin:18px 0 8px}
 }
 
 /* ===== 报表图表 ===== */
+/* 统计页支出分类/收入构成两卡上下排列、各自占满一行（并排太挤，图例名被挤成竖排） */
 .chart-grid{display:grid;grid-template-columns:1fr;gap:0}
-@media (min-width:760px){.chart-grid{grid-template-columns:1fr 1fr;column-gap:14px}}
 .chart-card{background:var(--card);border:1px solid var(--line);border-radius:18px;
   padding:16px;margin:12px 0;box-shadow:var(--shadow)}
 .chart-card h3{display:flex!important;font-size:15.5px}
 .legend{display:flex;gap:16px;font-size:13px;color:var(--muted);margin:4px 0 8px}
 .legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px}
-.trend-head{display:flex;align-items:center;gap:10px}
+.legend .line-i{width:18px;height:3px;border-radius:2px;vertical-align:middle}
+.net-grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:10px;text-align:center}
+.net-grid .k{display:block;font-size:12px;color:var(--muted)}
+.net-grid .v{display:block;font-size:17px;font-weight:700;font-variant-numeric:tabular-nums;margin:2px 0;white-space:nowrap}
+.net-grid .d{display:block;font-size:11.5px;color:var(--muted)}
+@media (max-width:420px){.net-grid .v{font-size:14.5px}}
+.trend-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cum-chip{flex:none;margin-left:auto;background:var(--bg);border:1px solid var(--line);border-radius:999px;
+  color:var(--muted);font-size:13px;font-weight:650;padding:5px 14px;min-height:36px;cursor:pointer;
+  display:flex;align-items:center;box-shadow:none}
+.cum-chip:hover,.cum-chip:active,.cum-chip:focus{background:var(--bg);box-shadow:none}
+.cum-chip.on{background:var(--primary);border-color:var(--primary);color:#fff}
+.cum-chip.on:hover,.cum-chip.on:active,.cum-chip.on:focus{background:var(--primary);box-shadow:none}
 .trend-head h3{flex:1;margin:0}
 .trend-switch{display:flex;flex:none;background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:3px}
 .trend-switch a{text-decoration:none;color:var(--muted);font-size:13px;font-weight:650;border-radius:999px;
@@ -3886,7 +4197,7 @@ h2{font-size:16px;margin:18px 0 8px}
   justify-content:center;z-index:1;font-size:12px;color:var(--muted)}
 .donut-c b{font-size:17px;color:var(--ink);font-variant-numeric:tabular-nums}
 .donut-legend{flex:1;min-width:0;font-size:14px}
-.donut-legend a{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.donut-legend a,.donut-legend .nm{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 @media (max-width:599px){.donut{width:118px;height:118px}.donut-wrap{gap:12px;flex-wrap:nowrap}}
 .donut-legend div{display:flex;align-items:center;gap:8px;padding:4px 0}
 .donut-legend i{width:11px;height:11px;border-radius:3px;flex:none}
@@ -3909,6 +4220,17 @@ svg text{font-family:inherit}
 body{padding-bottom:calc(104px + env(safe-area-inset-bottom))}
 @keyframes pagein{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 body>*{animation:pagein .18s ease-out}
+.anom-badge{display:inline-block;margin-left:6px;padding:1px 7px;border-radius:999px;
+  background:#fef3c7;color:#92400e;font-size:11.5px;font-weight:700;white-space:nowrap}
+html[data-mode="dark"] .anom-badge{background:#3a2a08;color:#fcd34d}
+.anom-line{margin:2px 0 8px;font-size:13px;color:#92400e}
+html[data-mode="dark"] .anom-line{color:#fcd34d}
+.anom-line a{color:inherit;font-weight:700}
+.fly-chip{position:fixed;z-index:130;pointer-events:none;background:var(--primary);
+  color:#fff;font-weight:750;font-size:14px;padding:6px 12px;border-radius:999px;
+  box-shadow:0 8px 22px rgba(0,0,0,.3);font-variant-numeric:tabular-nums}
+.rec-card.just-saved{animation:just-saved 1.2s ease}
+@keyframes just-saved{0%{box-shadow:0 0 0 2px var(--primary)}100%{box-shadow:none}}
 @media (prefers-reduced-motion:reduce){body>*{animation:none}*{transition:none!important}}
 /* 宽屏：底部 Tab 改成左侧竖排导航；手机和平板仍用底部栏 */
 @media (min-width:1200px){
@@ -3955,6 +4277,124 @@ a:active,button:active,.chip:active,.cat-cell:active{transform:scale(.98)}
 .saved-bar{background:#dcfce7;color:#166534;border:1px solid #bbf7d0;border-radius:12px;
   padding:11px 14px;margin:10px 0;font-size:14.5px;font-weight:600}
 html[data-mode="dark"] .saved-bar{background:#12351f;color:#86efac;border-color:#1d4d2e}
+/* 保存提示卡（借鉴 Sonner 带操作按钮的 toast，2026-12-24）：底部浮出，8 秒自动消失 */
+.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(84px + env(safe-area-inset-bottom));
+  z-index:90;display:flex;align-items:center;gap:10px;width:min(94vw,520px);box-sizing:border-box;
+  background:#1c2430;color:#f3f6fa;border-radius:16px;padding:12px 14px;
+  box-shadow:0 10px 30px rgba(0,0,0,.28);font-size:14.5px;animation:toast-in .25s ease}
+@keyframes toast-in{from{opacity:0;transform:translate(-50%,10px)}to{opacity:1;transform:translate(-50%,0)}}
+.toast .t-msg{flex:1;min-width:0;line-height:1.4}
+.toast .t-msg b{font-variant-numeric:tabular-nums}
+.toast a,.toast button{flex:none;border:none;cursor:pointer;text-decoration:none;font:inherit;font-size:14px;
+  font-weight:650;border-radius:10px;padding:7px 12px;min-height:0;line-height:1.3;
+  display:inline-flex;align-items:center;background:rgba(255,255,255,.14);color:#fff}
+.toast .t-main{background:var(--primary)}
+.toast form{margin:0;flex:none}
+@media (min-width:1200px){.toast{bottom:28px}}
+/* 界面抛光第一批（借鉴 transitions-dev / make-interfaces-feel-better /
+   mobile-design-system，2026-12-28 用户批准，只借思路原生实现）：
+   统一过渡节奏、弹窗抽屉滑入、胶囊按压回弹、保存对勾、删除淡出、
+   错误抖动定位；深色模式补边框与阴影。纯表现层，不动数据。 */
+:root{--ease-out:cubic-bezier(.22,.9,.3,1)}
+.sheet{animation:sheet-fade .22s var(--ease-out)}
+.sheet-box{animation:sheet-up .3s var(--ease-out)}
+@keyframes sheet-fade{from{opacity:0}to{opacity:1}}
+@keyframes sheet-up{from{transform:translateY(36px);opacity:.4}to{transform:none;opacity:1}}
+.qk-mask.on{animation:sheet-fade .18s var(--ease-out)}
+.qk-mask.on .qk{animation:qk-in .22s var(--ease-out)}
+@keyframes qk-in{from{transform:translate(-50%,-10px) scale(.98);opacity:0}
+  to{transform:translate(-50%,0) scale(1);opacity:1}}
+.chip,.cat-cell,.field-tab,.tool-pill,.sel-toggle,.trend-switch a,.year-row a,
+.month-grid a,.rank-tabs button,.cum-chip{transition:transform .12s var(--ease-out),
+  background-color .18s ease,color .18s ease,box-shadow .18s ease}
+.chip:active,.cat-cell:active,.field-tab:active,.tool-pill:active,
+.sel-toggle:active,.trend-switch a:active,.year-row a:active,
+.month-grid a:active,.rank-tabs button:active,.cum-chip:active{transform:scale(.93)}
+.btn,button{transition:transform .12s var(--ease-out),opacity .18s ease,
+  background-color .18s ease}
+.btn:active,button:active{transform:scale(.97)}
+.numkb-grid button:active{transform:none}
+.toast{animation:toast-in .32s var(--ease-out)}
+.toast .t-check{flex:none;width:24px;height:24px;border-radius:50%;
+  background:#22c55e;color:#fff;display:flex;align-items:center;justify-content:center;
+  font-size:14px;font-weight:800;animation:t-pop .45s var(--ease-out)}
+@keyframes t-pop{0%{transform:scale(.3);opacity:0}60%{transform:scale(1.25)}
+  100%{transform:scale(1);opacity:1}}
+.toast.leaving,.rec-card.leaving,tr.leaving{opacity:0;transform:translateX(24px);
+  transition:opacity .2s ease,transform .2s ease}
+.shake{animation:shake .35s ease}
+@keyframes shake{0%,100%{transform:none}25%{transform:translateX(-5px)}
+  55%{transform:translateX(5px)}80%{transform:translateX(-3px)}}
+#kbHint{font-weight:650}
+button.saving{opacity:.75;pointer-events:none}
+html[data-mode="dark"] .toast{background:#232b36;border:1px solid rgba(255,255,255,.14);
+  box-shadow:0 12px 34px rgba(0,0,0,.55)}
+html[data-mode="dark"] .sheet{background:rgba(0,0,0,.6)}
+html[data-mode="dark"] .sheet-box{box-shadow:0 -8px 30px rgba(0,0,0,.5)}
+html[data-mode="dark"] .qk{box-shadow:0 24px 60px rgba(0,0,0,.65)}
+@media (prefers-reduced-motion:reduce){
+  .sheet,.sheet-box,.qk-mask.on,.qk-mask.on .qk,.toast,.toast .t-check,.shake{animation:none}
+  .chip,.cat-cell,.field-tab,.btn,button{transition:none}}
+/* 快速搜索面板（借鉴 cmdk，2026-12-24）：桌面 Ctrl/⌘+K 唤起 */
+.qk-mask{position:fixed;inset:0;z-index:120;background:rgba(15,20,28,.45);display:none}
+.qk-mask.on{display:block}
+.qk{position:fixed;left:50%;top:12vh;transform:translateX(-50%);width:min(92vw,560px);
+  background:var(--card);border:1px solid var(--line);border-radius:18px;overflow:hidden;
+  box-shadow:0 24px 60px rgba(0,0,0,.3)}
+.qk input{width:100%;border:none;outline:none;background:transparent;color:var(--ink);
+  font-size:17px;padding:16px 18px;border-bottom:1px solid var(--line)}
+.qk .qk-list{max-height:46vh;overflow:auto;padding:6px}
+.qk .qk-item{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:12px;
+  color:var(--ink);text-decoration:none;font-size:15px;cursor:pointer}
+.qk .qk-item .sub{color:var(--muted);font-size:12.5px;margin-left:auto}
+.qk .qk-item.sel{background:rgba(120,130,145,.16)}
+.qk .qk-foot{display:flex;gap:14px;padding:9px 14px;border-top:1px solid var(--line);
+  color:var(--muted);font-size:12px}
+/* 明细勾选汇总（2026-12-24）：勾选模式下点行勾选，底部浮条汇总 */
+.sel-bar{position:fixed;left:50%;transform:translateX(-50%);
+  bottom:calc(84px + env(safe-area-inset-bottom));z-index:90;display:none;
+  align-items:center;gap:12px;max-width:min(94vw,560px);white-space:nowrap;overflow-x:auto;
+  background:#1c2430;color:#f3f6fa;border-radius:16px;padding:12px 16px;
+  box-shadow:0 10px 30px rgba(0,0,0,.28);font-size:14.5px}
+.sel-bar.on{display:flex}
+.sel-bar b{font-variant-numeric:tabular-nums}
+.sel-bar button{border:none;cursor:pointer;font-size:14px;font-weight:650;border-radius:10px;
+  padding:6px 12px;background:rgba(255,255,255,.14);color:#fff}
+@media (min-width:1200px){.sel-bar{bottom:28px}}
+body.sel-mode tr[data-sel],body.sel-mode .rec-card[data-sel]{cursor:pointer}
+body.sel-mode tr.sel-on td{background:rgba(29,127,242,.14)}
+body.sel-mode .rec-card.sel-on{outline:2px solid #1d7ff2;outline-offset:-2px}
+.sel-toggle,.tool-pill{border:1px solid var(--line);background:var(--card);color:var(--ink);
+  border-radius:999px;padding:4px 13px;font:inherit;font-size:13px;cursor:pointer;text-decoration:none;
+  display:inline-flex;align-items:center;min-height:30px}
+.list-toolbar{display:flex;align-items:center;gap:8px;margin:10px 0 8px}
+.list-toolbar .sp{flex:1}
+.range-chip{background:rgba(29,127,242,.14);color:var(--primary-dark);border-color:transparent;
+  font-weight:650}
+body.sel-mode .sel-toggle{background:var(--primary);color:#fff;border-color:var(--primary)}
+/* 悬停气泡（借鉴 floating-ui，2026-12-24） */
+.tip{position:fixed;z-index:130;pointer-events:none;background:#1c2430;color:#f3f6fa;
+  border-radius:10px;padding:7px 11px;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.28);
+  opacity:0;transition:opacity .12s;max-width:80vw}
+.tip.on{opacity:1}
+/* 附件拖放高亮 + 拖拽排序 */
+body.drag-file::after{content:"松开挂上附件";position:fixed;inset:14px;z-index:140;
+  border:2.5px dashed var(--primary);border-radius:20px;background:rgba(29,127,242,.08);
+  display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:700;
+  color:var(--primary-dark);pointer-events:none}
+[draggable="true"]{cursor:grab}
+.drag-over{outline:2px dashed var(--primary);outline-offset:-2px}
+.mom-pill{display:inline-block;border-radius:999px;padding:2px 10px;font-size:12.5px;
+  font-weight:650;margin-left:8px;vertical-align:2px}
+.mom-pill{background:rgba(255,255,255,.24)}
+.mom-pill.down{color:#d2f7dd}
+.mom-pill.up{color:#ffe0e0}
+.range-form{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.range-form[hidden]{display:none}
+.range-form input[type="date"]{border:1px solid var(--line);background:var(--card);
+  color:var(--ink);border-radius:10px;padding:7px 10px;font-size:14px}
+.range-form button{border:none;background:var(--primary);color:#fff;border-radius:10px;
+  padding:8px 16px;font-size:14px;font-weight:650;cursor:pointer}
 .switch-wrap{display:flex;flex-direction:column;align-items:center;gap:3px;flex:none;width:58px}
 .switch-wrap .lb{font-size:11px;color:var(--muted);line-height:1}
 input.switch{appearance:none;-webkit-appearance:none;width:46px;height:28px;min-height:28px;flex:none;
@@ -3988,6 +4428,170 @@ button.app-row:hover{background:var(--card)}
 .set-hero .sub{font-size:13.5px;color:rgba(255,255,255,.88);margin-top:3px}
 @media (min-width:900px){.set-groups{display:grid;grid-template-columns:1fr 1fr;column-gap:18px;align-items:start}}
 
+
+/* ===== 记一笔常驻数字键盘（挖财式：贴页面最底部，导航栏隐藏）+ 编辑变更标记 ===== */
+.kb-dock{position:fixed;left:0;right:0;bottom:0;z-index:45;max-width:640px;margin:0 auto;
+  background:var(--card);border-top:1px solid var(--line);
+  padding:6px 8px calc(6px + env(safe-area-inset-bottom));box-shadow:0 -4px 24px rgba(16,24,40,.16)}
+body.has-kb-dock{padding-bottom:calc(var(--kb-dock-h,340px) + 24px + env(safe-area-inset-bottom))}
+body.has-kb-dock .tabbar{display:none}
+/* 桌面宽屏导航是左侧竖排、不和右下角键盘打架，记一笔也保留，不然没法回主页 */
+@media (min-width:1200px){body.has-kb-dock .tabbar{display:block}}
+/* 记一笔/编辑左上角关闭：不想记了点 ✕ 回主页（手机底部导航隐藏时唯一的出口） */
+.tb-close{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;
+  border-radius:50%;background:var(--card);border:1px solid var(--line);color:var(--muted);
+  text-decoration:none;font-size:15px;flex:none}
+.kb-dock .note-inline{margin:0 0 4px}
+.kb-dock .note-inline input{padding:7px 12px;font-size:14px}
+.kb-dock #fieldTabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;margin:0 0 6px;padding:1px}
+.kb-dock #fieldTabs::-webkit-scrollbar{display:none}
+.kb-dock .field-tab{flex:none;min-height:32px!important;padding:5px 12px!important;font-size:13px!important}
+#editChangeSummary{display:none;padding:2px 4px 6px;font-size:13px;color:var(--muted)}
+#editChangeSummary.show{display:block}
+.changed-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#d64545;
+  margin-left:5px;flex:none;vertical-align:super}
+.amount-wrap{position:relative}
+.amount-wrap .changed-dot{position:absolute;top:8px;right:8px;margin:0}
+.copy-src{background:rgba(120,130,145,.1);border-radius:12px;padding:9px 13px;font-size:13px;
+  color:var(--muted);margin:10px 0 2px}
+input.kb-err{border-color:#d64545!important;outline:1px solid #d64545}
+input.kb-target{border-color:var(--primary)!important;outline:2px solid var(--primary)}
+.numkb-head{display:flex;justify-content:space-between;align-items:center;padding:0 4px 4px;
+  font-size:12px;color:var(--muted)}
+.numkb-head b{color:var(--primary-dark)}
+/* 挖财式 5 列 4 行紧凑深色键面；保存键用主题色变量，跟主题配色和深色模式走 */
+.numkb-grid{display:grid;grid-template-columns:repeat(5,1fr);grid-template-rows:repeat(4,54px);
+  gap:1px;background:#2e3138;border-radius:10px;overflow:hidden}
+.numkb-grid button,.numkb-grid a.kb-key{min-height:0;height:100%;font-size:20px;border-radius:0;border:none;
+  background:#3a3e46;color:#f2f3f5;cursor:pointer;font-family:inherit;padding:0;
+  display:flex;align-items:center;justify-content:center;text-decoration:none}
+.numkb-grid button:hover,.numkb-grid a.kb-key:hover{background:#464b55;color:#fff}
+.numkb-grid button:active{background:#525863}
+.numkb-grid button.op{font-weight:600}
+.numkb-grid button.kb-txt{font-size:16px}
+.numkb-grid button:disabled{opacity:.4;cursor:default}
+.numkb-grid .kb-muldiv{display:flex}
+.numkb-grid .kb-muldiv button{flex:1;font-size:17px}
+.numkb-grid button.kb-save{grid-row:span 2;background:var(--primary);color:#fff;
+  font-size:17px;font-weight:700}
+.numkb-grid button.kb-save:hover{background:var(--primary-dark);color:#fff}
+.numkb-grid button.kb-save:disabled{opacity:.45}
+/* 点备注/商家等打字框：系统键盘升起替代数字键盘区（手机和平板；桌面物理键盘不遮挡不隐藏） */
+#sysKbBar{display:none}
+@media (max-width:1180px){
+  body.sys-kb .numkb-grid,body.sys-kb .numkb-head{display:none}
+  body.sys-kb #sysKbBar{display:flex;gap:8px;margin-top:6px}
+}
+#sysKbBar button{flex:1;min-height:44px;border-radius:10px;border:1px solid var(--line);
+  background:var(--card);color:var(--ink);font-size:15px;font-family:inherit;cursor:pointer}
+#sysKbBar button:disabled{opacity:.45;cursor:default}
+#sysKbBar #sysKbSave{flex:1.4;background:var(--primary);border-color:var(--primary);
+  color:#fff;font-weight:700}
+#kbHint{color:#d64545;font-size:12.5px;min-height:0}
+/* 平板竖屏 760-999：表单列居中最大 720，键盘底部固定、与内容列同宽居中（手机版放大，不悬浮右下）；
+   类别胶囊区靠 720 宽自然多排；金额/利息只读走页面键盘（JS wideMq 同步此断点） */
+@media (min-width:760px) and (max-width:999px){
+  body.has-kb-dock{padding-left:max(24px,calc((100% - 720px)/2));
+    padding-right:max(24px,calc((100% - 720px)/2))}
+  .kb-dock{left:0;right:0;width:auto;max-width:720px;bottom:0;margin:0 auto;
+    border:none;border-top:1px solid var(--line);border-radius:0;
+    padding:8px 12px calc(8px + env(safe-area-inset-bottom))}
+  .kb-dock #fieldTabs{flex-wrap:wrap;overflow-x:visible}
+  .numkb-grid{grid-template-rows:repeat(4,56px)}
+}
+/* 宽屏 >=1000（含平板横屏，2026-12-27 用户截图：横屏落平板档表单720居中+键盘大宽条太怪）：右下紧凑键盘+物理键盘打字；表单列右内边距预留键盘位，
+   表单右缘与键盘左缘对齐、键盘右缘与 1200 内容列右缘对齐，不留大片空白错位 */
+@media (min-width:1000px){
+  body.has-kb-dock{padding-right:calc(max(24px,(100% - 1200px)/2) + 384px)}
+  .kb-dock{left:auto;right:max(24px,calc((100% - 1200px)/2));width:360px;bottom:18px;
+    border:1px solid var(--line);border-radius:16px;padding:8px 10px 10px}
+  .numkb-grid{grid-template-rows:repeat(4,50px)}
+  .numkb-grid button{font-size:18px}
+}
+/* ===== 胶囊配色（2026-12-23 用户选 A+C）：分类淡彩底按大类分色，
+   其他胶囊浅灰底去边框，选中主题色渐变+阴影 ===== */
+.chip,.cat-cell{background:rgba(120,130,145,.13);border-color:transparent;color:var(--ink)}
+.chip:hover{border-color:transparent;background:rgba(120,130,145,.22);color:var(--ink)}
+.chip.on,.cat-cell.on,.field-tab.on{background:linear-gradient(135deg,var(--primary),var(--primary-dark));
+  border-color:transparent;color:#fff;font-weight:600;box-shadow:0 3px 10px rgba(16,24,40,.22)}
+html[data-mode="dark"] .chip,html[data-mode="dark"] .cat-cell{background:rgba(120,130,145,.22);color:var(--ink)}
+html[data-mode="dark"] .chip.on,html[data-mode="dark"] .cat-cell.on,html[data-mode="dark"] .field-tab.on{
+  background:linear-gradient(135deg,var(--primary),var(--primary-dark));color:#fff}
+.chip.cc0,.cat-cell.cc0{background:#fff1e5;color:#9a4a00}
+.chip.cc1,.cat-cell.cc1{background:#e5f0ff;color:#1550a0}
+.chip.cc2,.cat-cell.cc2{background:#ffe9f2;color:#a01c58}
+.chip.cc3,.cat-cell.cc3{background:#e2f5ef;color:#0b6b52}
+.chip.cc4,.cat-cell.cc4{background:#f0e9ff;color:#5b32b8}
+.chip.cc5,.cat-cell.cc5{background:#ffe9e9;color:#a11d1d}
+.chip.cc6,.cat-cell.cc6{background:#e8ecff;color:#2f3fae}
+.chip.cc7,.cat-cell.cc7{background:#fff6d9;color:#8a6400}
+html[data-mode="dark"] .chip.cc0,html[data-mode="dark"] .cat-cell.cc0{background:rgba(232,106,23,.20);color:#ffb27a}
+html[data-mode="dark"] .chip.cc1,html[data-mode="dark"] .cat-cell.cc1{background:rgba(60,130,246,.20);color:#93c0ff}
+html[data-mode="dark"] .chip.cc2,html[data-mode="dark"] .cat-cell.cc2{background:rgba(236,72,153,.20);color:#ffa8cb}
+html[data-mode="dark"] .chip.cc3,html[data-mode="dark"] .cat-cell.cc3{background:rgba(20,184,166,.20);color:#6fe3cb}
+html[data-mode="dark"] .chip.cc4,html[data-mode="dark"] .cat-cell.cc4{background:rgba(139,92,246,.22);color:#c4a8ff}
+html[data-mode="dark"] .chip.cc5,html[data-mode="dark"] .cat-cell.cc5{background:rgba(239,68,68,.20);color:#ffaaaa}
+html[data-mode="dark"] .chip.cc6,html[data-mode="dark"] .cat-cell.cc6{background:rgba(99,102,241,.24);color:#aeb6ff}
+html[data-mode="dark"] .chip.cc7,html[data-mode="dark"] .cat-cell.cc7{background:rgba(234,179,8,.20);color:#f5d76e}
+.chip.cc0.on,.chip.cc1.on,.chip.cc2.on,.chip.cc3.on,.chip.cc4.on,.chip.cc5.on,.chip.cc6.on,.chip.cc7.on,
+.cat-cell.cc0.on,.cat-cell.cc1.on,.cat-cell.cc2.on,.cat-cell.cc3.on,.cat-cell.cc4.on,.cat-cell.cc5.on,
+.cat-cell.cc6.on,.cat-cell.cc7.on{background:linear-gradient(135deg,var(--primary),var(--primary-dark));color:#fff}
+#merchantChips .chip,#tagsChips .chip{background:rgba(120,130,145,.13);border-color:transparent}
+#merchantChips .chip.on,#tagsChips .chip.on{background:linear-gradient(135deg,var(--primary),var(--primary-dark));color:#fff}
+html[data-mode="dark"] #merchantChips .chip,html[data-mode="dark"] #tagsChips .chip{background:rgba(120,130,145,.22)}
+html[data-mode="dark"] #merchantChips .chip.on,html[data-mode="dark"] #tagsChips .chip.on{
+  background:linear-gradient(135deg,var(--primary),var(--primary-dark));color:#fff}
+/* 类型页签不吃全局 button:hover：手机 WebView 点过/滑过后 hover 会粘住，
+   旧页签变整块主题蓝、看起来像两个都选中（2026-12-28 用户截图） */
+.type-tab:hover{background:none;color:var(--muted)}
+.type-tab.on:hover{background:var(--card);color:var(--primary-dark)}
+/* 桌面宽屏：备注+字段胶囊回到主表单列（JS 按断点搬节点），键盘坞只剩数字键盘；
+   手机/平板仍吸在键盘上方常驻（挖财式拇指区） */
+#noteTabsHome .note-inline{margin:0 0 8px}
+#noteTabsHome #fieldTabs{flex-wrap:wrap;margin:0}
+/* 桌面小键盘可拖动：抓顶部「正在输入」条拖，位置记本机浏览器，双击条复位右下角 */
+@media (min-width:1000px){
+  .numkb-head{cursor:move;user-select:none;-webkit-user-select:none;touch-action:none;
+    padding:2px 4px 6px}
+  .kb-dock.dragging{box-shadow:0 10px 36px rgba(16,24,40,.28)}
+}
+/* 记一笔一屏固定（2026-12-20 定案）：中间胶囊面板固定大小，胶囊按区域
+   能放多少显示多少，放不下隐藏、末尾「全部」打开完整弹窗（JS fitFixedPanel
+   按面板实际宽高动态截断）；整页不上下滚动，小屏压缩键高适配 */
+.fixed-panel{overflow:hidden;touch-action:pan-y}
+/* 中间面板：分类胶囊铺满 + 最近账户一行常驻底部（2026-12-21） */
+#fieldCat{display:flex;flex-direction:column}
+#fieldCat>h3{flex:none}
+#fieldCat>.chips{min-height:0;overflow:hidden;align-content:flex-start}
+#recentAcctWrap{flex:none;margin-top:auto;padding-top:6px;border-top:1px solid var(--line)}
+#recentAcctWrap h3{margin:0 0 6px;font-size:13px;color:var(--muted);font-weight:600}
+.recent-acct-row{display:flex;gap:8px;flex-wrap:nowrap;overflow-x:auto;padding:2px 1px 4px;scrollbar-width:none;-webkit-overflow-scrolling:touch;
+  cursor:grab;user-select:none;-webkit-user-select:none}
+.recent-acct-row.dragging{cursor:grabbing}
+.recent-acct-row .chip{-webkit-user-drag:none}
+.recent-acct-row::-webkit-scrollbar{display:none}
+.recent-acct-row .chip{flex:none}
+.recent-acct-row .chip.on{background:var(--primary);border-color:var(--primary);color:#fff;font-weight:600}
+@media (max-width:999px){
+  html:has(body.has-kb-dock),body.has-kb-dock{height:100dvh;overflow:hidden}
+  /* 中间面板首帧预留高度（顶栏+金额卡约240 + 键盘坞），JS fitFixedPanel
+     再校准到像素级；不预留时面板先撑满全屏胶囊、键盘盖在上面，JS 跑完
+     面板一缩、键盘下移，显得卡顿跳动 */
+  body.has-kb-dock #fieldCat,body.has-kb-dock #fieldAcct,
+  body.has-kb-dock #fieldMore,body.has-kb-dock #fieldAttach{
+    height:calc(100dvh - var(--kb-dock-h,372px) - 240px);min-height:180px;overflow:hidden}
+  #clearDefaultsBtn{position:fixed;right:10px;z-index:46;
+    bottom:calc(var(--kb-dock-h,340px) + 8px);background:var(--card)}
+}
+@media (max-width:999px) and (max-height:720px){
+  .numkb-grid{grid-template-rows:repeat(4,46px)}
+  .kb-dock .field-tab{min-height:28px!important}
+}
+@media (max-width:999px) and (max-height:620px){
+  .numkb-grid{grid-template-rows:repeat(4,40px)}
+  .numkb-grid button{font-size:17px}
+}
+
 /* ===== 统计页一行筛选 + 待报销卡片 / 实体管理 ===== */
 .stats-filter{display:flex;gap:8px;align-items:center;flex-wrap:nowrap;margin:6px 0 2px}
 .stats-filter select{flex:1;min-width:0;width:auto;margin:0;font-size:15px}
@@ -4004,6 +4608,25 @@ button.app-row:hover{background:var(--card)}
 .custom-panel .cp-row a:hover:not(.on){background:var(--bg);color:var(--ink)}
 .custom-panel .cp-row a.on:hover{background:var(--primary);color:#fff}
 .period-nav{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:8px 0 2px;position:relative}
+.hero .cmp{font-size:13.5px;color:rgba(255,255,255,.92);margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,.25);line-height:1.65;font-variant-numeric:tabular-nums}
+.rank-tabs{display:flex;gap:0;background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:3px;width:fit-content;max-width:100%}
+.rank-tabs button{border:none;background:none;color:var(--muted);font-size:13px;font-weight:650;border-radius:999px;padding:5px 14px;min-height:30px;cursor:pointer;font-family:inherit;white-space:nowrap}
+.rank-tabs button.on{background:var(--primary);color:#fff}
+a.rank-row{display:block;text-decoration:none;color:inherit}
+.cat-rank-head{cursor:pointer}
+.cat-toggle{border:none;background:none;color:inherit;font:inherit;font-weight:600;padding:4px 2px;min-height:36px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;min-width:0;text-align:left}
+.cat-toggle:hover,.cat-toggle:active,.cat-toggle:focus{background:none;box-shadow:none}
+.cat-toggle .chev{display:inline-block;transition:transform .15s;color:var(--muted);flex:none}
+.cat-rank-item.open .cat-toggle .chev{transform:rotate(90deg)}
+.cat-detail{flex:none;text-decoration:none;color:var(--primary-dark);border:1px solid var(--line);background:var(--bg);border-radius:999px;padding:4px 11px;min-height:32px;display:inline-flex;align-items:center;font-size:12.5px;font-weight:650;white-space:nowrap}
+.cat-subs{margin:0 0 10px 14px;border-left:2px solid var(--line);padding-left:10px}
+.cat-sub .hbar{margin:7px 0}
+.cat-sub .hbar .top{font-size:13px}
+.cat-sub .hbar .bar-wrap{height:4px;margin-top:4px}
+.bal-fold>summary{list-style:none;cursor:pointer;font-size:15.5px;font-weight:700;display:flex;align-items:center;gap:8px}
+.bal-fold>summary::-webkit-details-marker{display:none}
+.bal-fold>summary .chev{margin-left:auto;color:var(--muted);font-weight:600;font-size:13px}
+.trend-hint{font-size:12.5px;color:var(--muted);margin-top:6px}
 .period-nav>a{text-decoration:none;color:var(--primary-dark);font-weight:700;font-size:14.5px;background:var(--card);
   border:1px solid var(--line);border-radius:999px;padding:7px 14px;min-height:36px;display:flex;align-items:center}
 .period-mid{display:flex;align-items:center;gap:6px}
@@ -4344,7 +4967,270 @@ def tabbar(cur):
             + "</div></nav>")
 
 
-KEEP_JS = '<script>(function(){try{\nvar key=location.pathname+location.search;\nvar ds=document.querySelectorAll("details[data-keep]");\nvar saved={};try{saved=JSON.parse(sessionStorage.getItem("bk-open:"+key)||"{}")}catch(e){}\nds.forEach(function(d){var id=d.getAttribute("data-keep");\n  if(id in saved)d.open=!!saved[id];\n  d.addEventListener("toggle",function(){saved[id]=d.open;\n    try{sessionStorage.setItem("bk-open:"+key,JSON.stringify(saved))}catch(e){}});});\ndocument.addEventListener("click",function(e){\n  var t=e.target.closest(".rec-card,.rb-row,tr[data-href],a[href^=\'/record\'],a[href^=\'/edit\']");\n  if(t){try{sessionStorage.setItem("bk-scroll:"+key,JSON.stringify({y:window.scrollY,t:Date.now()}))}catch(e){}}},true);\nvar nav=(performance.getEntriesByType&&performance.getEntriesByType("navigation")[0])||{};\nvar back=nav.type==="back_forward"||/\\/(record|edit)(\\?|$)/.test(document.referrer||"");\nif(back){try{var sc=JSON.parse(sessionStorage.getItem("bk-scroll:"+key)||"null");\n  if(sc&&Date.now()-sc.t<1800000)requestAnimationFrame(function(){window.scrollTo(0,sc.y)});}catch(e){}}\n}catch(e){}})();</script>'
+KEEP_JS = '<script>(function(){try{\nvar key=location.pathname+location.search;\nvar ds=document.querySelectorAll("details[data-keep]");\nvar saved={};try{saved=JSON.parse(sessionStorage.getItem("bk-open:"+key)||"{}")}catch(e){}\nds.forEach(function(d){var id=d.getAttribute("data-keep");\n  if(id in saved)d.open=!!saved[id];\n  d.addEventListener("toggle",function(){saved[id]=d.open;\n    try{sessionStorage.setItem("bk-open:"+key,JSON.stringify(saved))}catch(e){}});});\ndocument.addEventListener("click",function(e){\n  var t=e.target.closest(".rec-card,.rb-row,tr[data-href],a[href^=\'/record\'],a[href^=\'/edit\']");\n  if(t){try{sessionStorage.setItem("bk-scroll:"+key,JSON.stringify({y:window.scrollY,t:Date.now()}))}catch(e){}}\n  if(location.pathname==="/stats"){var sw=e.target.closest("a[href]");\n    if(sw){try{var u=new URL(sw.href);\n      if(u.pathname===location.pathname)sessionStorage.setItem("bk-scroll:"+u.pathname+u.search,JSON.stringify({y:window.scrollY,t:Date.now(),keep:1}))}catch(e){}}}},true);\ndocument.addEventListener("change",function(e){\n  if(location.pathname!=="/stats")return;\n  var f=e.target.closest&&e.target.closest("form.topbar-pill-form");\n  if(!f||(f.method||"get").toLowerCase()!=="get")return;\n  try{var q=new URLSearchParams(new FormData(f)).toString();\n    sessionStorage.setItem("bk-scroll:"+location.pathname+(q?"?"+q:""),JSON.stringify({y:window.scrollY,t:Date.now(),keep:1}))}catch(err){}},true);\nvar nav=(performance.getEntriesByType&&performance.getEntriesByType("navigation")[0])||{};\nvar back=nav.type==="back_forward"||/\\/(record|edit)(\\?|$)/.test(document.referrer||"");\ntry{var sc=JSON.parse(sessionStorage.getItem("bk-scroll:"+key)||"null");\n  if(sc&&Date.now()-sc.t<1800000&&(back||sc.keep)){sessionStorage.removeItem("bk-scroll:"+key);\n    requestAnimationFrame(function(){window.scrollTo(0,sc.y)});}}catch(e){}\n}catch(e){}})();</script>'
+
+
+# 界面抛光第一批 JS（2026-12-28）：保存锁定防连点、删除淡出、错误抖动定位
+POLISH_JS = """<script>(function(){try{
+window.bkShake=function(el){if(!el)return;el.classList.remove("shake");
+  void el.offsetWidth;el.classList.add("shake");
+  setTimeout(function(){el.classList.remove("shake")},400);};
+document.addEventListener("submit",function(e){
+  var f=e.target;if(!f||f.tagName!=="FORM")return;
+  var act=f.getAttribute("action")||"";
+  if(f.id==="addForm"||f.id==="editForm"){
+    if(f.dataset.saving){e.preventDefault();return;}
+    // 校验未过时表单自己的 submit 处理会 preventDefault；延一拍确认真提交再锁定
+    setTimeout(function(){
+      if(e.defaultPrevented||f.dataset.saving)return;f.dataset.saving="1";
+      f.querySelectorAll('button[type="submit"],.kb-save,.kb-again').forEach(function(b){
+        b.disabled=true;b.classList.add("saving");
+        if(b.classList.contains("kb-save"))b.textContent="保存中…";});
+      ["sysKbSave","sysKbAgain"].forEach(function(id){
+        var b=document.getElementById(id);if(b)b.disabled=true;});
+    },0);
+    return;
+  }
+  if(act==="/delete"&&!f.dataset.leaving){
+    e.preventDefault();f.dataset.leaving="1";
+    var host=f.closest(".toast,.rec-card,tr")||f;
+    host.classList.add("leaving");
+    setTimeout(function(){f.submit();},200);
+  }
+},true);
+// 金额飞入明细（app-craft-pro 思路，2026-12-28）：记完跳回明细时，
+// 金额胶囊从提示卡飞到新记录那一行，落点高亮；找不到行就跳过，不挡操作
+var _toast=document.getElementById("savedToast");
+if(_toast&&!window.matchMedia("(prefers-reduced-motion: reduce)").matches){
+  var _view=_toast.querySelector('a[href^="/record?id="]');
+  var _amt=_toast.querySelector(".t-msg b");
+  if(_view&&_amt){
+    var _uid=_view.getAttribute("href").split("id=")[1];
+    var _row=document.querySelector('a.rec-card[href*="id='+_uid+'"],.rec-card[data-id="'+_uid+'"]');
+    if(!_row){document.querySelectorAll("a.rec-card").forEach(function(c){
+      if(c.getAttribute("href")&&c.getAttribute("href").indexOf(_uid)>=0)_row=c;});}
+    if(_row){
+      var _r1=_amt.getBoundingClientRect(),_r2=_row.getBoundingClientRect();
+      if(_r2.top>0&&_r2.top<window.innerHeight){
+        var _chip=document.createElement("div");_chip.className="fly-chip";
+        _chip.textContent=_amt.textContent;
+        _chip.style.left=_r1.left+"px";_chip.style.top=_r1.top+"px";
+        document.body.appendChild(_chip);
+        _chip.animate([
+          {transform:"translate(0,0) scale(1)",opacity:1},
+          {transform:"translate("+(_r2.left+14-_r1.left)+"px,"+(_r2.top+10-_r1.top)+"px) scale(.82)",opacity:.9}
+        ],{duration:520,easing:"cubic-bezier(.22,.9,.3,1)"}).onfinish=function(){
+          _chip.remove();_row.classList.add("just-saved");};
+      }else{_row.classList.add("just-saved");}
+    }
+  }
+}
+}catch(e){}})();</script>"""
+
+
+# 弹层返回守卫：弹窗打开时 pushState 加一层，返回键先关弹窗不退出页面；
+# 手动关弹窗时同步 history.back，避免返回栈错乱。全站统一观察 .sheet 等弹层。
+SHEET_BACK_JS = '<script>(function(){try{\n' \
+'var SEL=".sheet,#catSheet,#bkImgViewer,#customPanel,details.month-pick,.fixed-panel";\n' \
+'var stack=[],suppress=0;\n' \
+'function isOpen(el){if(el.tagName==="DETAILS")return !!el.open;' \
+'if(el.classList&&el.classList.contains("fixed-panel"))return el.style.overflowY==="auto";' \
+'return !el.hidden&&el.style.display!=="none";}\n' \
+'function closeEl(el){el.dataset.bkOvPop="1";' \
+'if(el.tagName==="DETAILS"){el.removeAttribute("open");return;}' \
+'if(el.classList&&el.classList.contains("fixed-panel")){el.style.overflowY="hidden";' \
+'var b=el.querySelector(".fit-all-btn");if(b)b.textContent="全部";return;}' \
+'if(el.id==="bkImgViewer"){el.style.display="none";document.body.style.overflow="";' \
+'var im=document.getElementById("bkImgBig");if(im)im.removeAttribute("src");return;}' \
+'if(el.id==="customPanel"){el.hidden=true;var bk=document.getElementById("cpBackdrop");if(bk)bk.hidden=true;return;}' \
+'el.style.display="none";}\n' \
+'function scan(el,init){if(!el.matches||!el.matches(SEL))return;' \
+'var open=isOpen(el),was=el.dataset.bkOvOpen==="1";' \
+'if(open&&!was){el.dataset.bkOvOpen="1";if(init)return;stack.push(el);' \
+'try{history.pushState({bkOv:1},"",location.href);}catch(e){}}\n' \
+'else if(!open&&was){el.dataset.bkOvOpen="";var i=stack.indexOf(el);if(i>=0)stack.splice(i,1);' \
+'if(el.dataset.bkOvPop){delete el.dataset.bkOvPop;return;}' \
+'if(i>=0&&history.state&&history.state.bkOv){try{history.replaceState(null,"",location.href);}catch(e){}}}}\n' \
+'document.querySelectorAll(SEL).forEach(function(el){scan(el,true);});\n' \
+'var mo=new MutationObserver(function(ms){ms.forEach(function(m){scan(m.target,false);});});\n' \
+'mo.observe(document.body,{subtree:true,attributes:true,attributeFilter:["style","hidden","open"]});\n' \
+'window.addEventListener("popstate",function(e){' \
+'if(suppress>0){suppress--;return;}' \
+'for(var i=stack.length-1;i>=0;i--){if(isOpen(stack[i])){closeEl(stack[i]);return;}}' \
+'if(!(e.state&&e.state.bkOv))history.back();});\n' \
+'}catch(e){}})();</script>'
+
+
+def saved_toast(recs, uid):
+    """记完一笔后的提示卡：摘要 + 撤销（进回收站）+ 再记一笔 + 查看，8 秒自动消失。"""
+    r = next((x for x in recs if x["uuid"] == uid), None) if uid else None
+    if not r:
+        return ""
+    _cat = "/".join(x for x in (r.get("cat1"), r.get("cat2")) if x)
+    _desc = " ".join(x for x in (effective_type(r), _cat, r.get("merchant") or "") if x)
+    return ('<div class="toast" id="savedToast"><span class="t-check">✓</span>'
+            '<div class="t-msg">已记 '
+            f'{esc(_desc)} <b>¥{money(r["amount"])}</b></div>'
+            '<form method="post" action="/delete">'
+            f'<input type="hidden" name="id" value="{esc(uid)}">'
+            '<input type="hidden" name="interest_action" value="both">'
+            f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
+            '<button type="submit">撤销</button></form>'
+            '<a href="/add">再记</a>'
+            f'<a class="t-main" href="/record?id={esc(uid)}">查看</a></div>'
+            '<script>setTimeout(function(){var t=document.getElementById("savedToast");'
+            'if(t){t.classList.add("leaving");setTimeout(function(){t.remove();},220);}},8000);</script>')
+
+
+# 快速搜索面板 + 金额滚动（借鉴 cmdk / number-flow，2026-12-24，原生实现）
+QK_JS = """<div class="qk-mask" id="qkMask"><div class="qk">
+<input id="qkInput" placeholder="搜账目、商家、备注…（回车搜索）" autocomplete="off">
+<div class="qk-list" id="qkList"></div>
+<div class="qk-foot"><span>↑↓ 选择</span><span>↵ 打开</span><span>esc 关闭</span>
+<span style="margin-left:auto">Ctrl/⌘ K 随时唤起</span></div></div></div>
+<script>(function(){
+var mask=document.getElementById("qkMask"),inp=document.getElementById("qkInput"),
+    list=document.getElementById("qkList"),sel=0,items=[];
+var PAGES=[["记一笔","/add","新建记录"],["明细","/month","本月流水"],
+["统计","/stats","分类与趋势"],["账户","/accounts","余额与信用卡"],
+["按账单月","/billing","账单周期"],["报销管理","/reimburse","待报销/已报销"],
+["搜索","/search","高级筛选"]];
+function render(){
+  var q=inp.value.trim();items=[];
+  if(q)items.push(["搜索「"+q+"」","/search?q="+encodeURIComponent(q),"全部账本"]);
+  PAGES.forEach(function(p){if(!q||p[0].indexOf(q)!==-1)items.push(p);});
+  if(sel>=items.length)sel=0;
+  list.innerHTML=items.map(function(p,i){
+    return '<a class="qk-item'+(i===sel?" sel":"")+'" href="'+p[1]+'">'+
+      p[0].replace(/</g,"&lt;")+'<span class="sub">'+p[2]+"</span></a>";}).join("");
+}
+function open(){mask.classList.add("on");inp.value="";sel=0;render();
+  setTimeout(function(){inp.focus();},30);}
+function close(){mask.classList.remove("on");}
+document.addEventListener("keydown",function(e){
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();
+    mask.classList.contains("on")?close():open();return;}
+  if(!mask.classList.contains("on"))return;
+  if(e.key==="Escape")close();
+  else if(e.key==="ArrowDown"){e.preventDefault();sel=Math.min(sel+1,items.length-1);render();}
+  else if(e.key==="ArrowUp"){e.preventDefault();sel=Math.max(sel-1,0);render();}
+  else if(e.key==="Enter"&&items[sel]){location.href=items[sel][1];}
+});
+inp.addEventListener("input",function(){sel=0;render();});
+mask.addEventListener("click",function(e){if(e.target===mask)close();});
+// 金额滚动：.roll-num 从 data-from 滚到 data-to（记完一笔后本月支出）
+document.querySelectorAll(".roll-num").forEach(function(el){
+  var from=parseFloat(el.getAttribute("data-from")),to=parseFloat(el.getAttribute("data-to"));
+  if(isNaN(from)||isNaN(to)||from===to)return;
+  var t0=null;
+  function fmt(v){return "¥"+v.toLocaleString("zh-CN",
+    {minimumFractionDigits:2,maximumFractionDigits:2});}
+  function step(t){if(!t0)t0=t;var p=Math.min((t-t0)/650,1);
+    p=1-Math.pow(1-p,3);el.textContent=fmt(from+(to-from)*p);
+    if(p<1)requestAnimationFrame(step);}
+  requestAnimationFrame(step);
+});
+// 明细勾选汇总：点「勾选汇总」进勾选模式，点行/卡片勾选，底部浮条出合计
+(function(){
+  var bar=document.createElement("div");bar.className="sel-bar";document.body.appendChild(bar);
+  function fmt(v){return "¥"+v.toLocaleString("zh-CN",
+    {minimumFractionDigits:2,maximumFractionDigits:2});}
+  function upd(){
+    var rows=document.querySelectorAll(".sel-on"),exp=0,inc=0;
+    rows.forEach(function(r){exp+=parseFloat(r.dataset.exp||0);
+      inc+=parseFloat(r.dataset.inc||0);});
+    if(!rows.length){bar.classList.remove("on");return;}
+    bar.innerHTML="<span>已选 <b>"+rows.length+"</b> 笔</span>"+
+      "<span>支出 <b>"+fmt(exp)+"</b></span><span>收入 <b>"+fmt(inc)+"</b></span>"+
+      "<span>净额 <b>"+fmt(inc-exp)+"</b></span>"+
+      '<button type="button" id="selClear">清除</button>';
+    bar.classList.add("on");
+    document.getElementById("selClear").onclick=function(){
+      document.querySelectorAll(".sel-on").forEach(function(r){
+        r.classList.remove("sel-on");});upd();};
+  }
+  document.addEventListener("click",function(e){
+    if(e.target.closest(".range-toggle")){
+      var rf=document.getElementById("rangeForm");
+      if(rf){rf.hidden=!rf.hidden;
+        if(!rf.hidden){var d=rf.querySelector('input[type="date"]');
+          if(d&&!d.value)d.value=new Date().toISOString().slice(0,10);}}
+      return;}
+    var tg=e.target.closest(".sel-toggle");
+    if(tg){document.body.classList.toggle("sel-mode");
+      if(!document.body.classList.contains("sel-mode")){
+        document.querySelectorAll(".sel-on").forEach(function(r){
+          r.classList.remove("sel-on");});upd();}
+      return;}
+    if(!document.body.classList.contains("sel-mode"))return;
+    var row=e.target.closest("tr[data-sel],.rec-card[data-sel]");
+    if(row){e.preventDefault();e.stopPropagation();
+      row.classList.toggle("sel-on");upd();}
+  },true);
+})();
+// 悬停气泡：data-tip 元素悬停/点按显示，自动避开屏幕边缘
+(function(){
+  var tip=document.createElement("div");tip.className="tip";document.body.appendChild(tip);
+  function show(el){
+    tip.textContent=el.getAttribute("data-tip");tip.classList.add("on");
+    var r=el.getBoundingClientRect();
+    var x=Math.min(Math.max(r.left+r.width/2-tip.offsetWidth/2,8),
+                   innerWidth-tip.offsetWidth-8);
+    var y=r.top-tip.offsetHeight-8;if(y<8)y=r.bottom+8;
+    tip.style.left=x+"px";tip.style.top=y+"px";
+  }
+  document.addEventListener("mouseover",function(e){
+    var el=e.target.closest("[data-tip]");if(el)show(el);});
+  document.addEventListener("mouseout",function(e){
+    if(e.target.closest("[data-tip]"))tip.classList.remove("on");});
+})();
+// 附件拖放：桌面把文件拖进记一笔/编辑页，松开挂到附件
+(function(){
+  var inp=document.querySelector('input[name="attach"]');if(!inp)return;
+  var depth=0;
+  document.addEventListener("dragenter",function(e){
+    if(e.dataTransfer&&[].indexOf.call(e.dataTransfer.types,"Files")!==-1){
+      depth++;document.body.classList.add("drag-file");}});
+  document.addEventListener("dragleave",function(){
+    if(--depth<=0){depth=0;document.body.classList.remove("drag-file");}});
+  document.addEventListener("dragover",function(e){e.preventDefault();});
+  document.addEventListener("drop",function(e){
+    e.preventDefault();depth=0;document.body.classList.remove("drag-file");
+    if(!e.dataTransfer||!e.dataTransfer.files.length)return;
+    try{inp.files=e.dataTransfer.files;}catch(err){return;}
+    inp.dispatchEvent(new Event("change",{bubbles:true}));
+    var blk=document.getElementById("fieldAttach");
+    if(blk)blk.style.display="";
+  });
+})();
+// 拖拽排序：[data-drag-group] 容器内 [draggable] 互相拖，松手 POST 新顺序
+(function(){
+  document.querySelectorAll("[data-drag-group]").forEach(function(box){
+    var dragEl=null;
+    box.querySelectorAll("[draggable]").forEach(function(el){
+      el.addEventListener("dragstart",function(e){dragEl=el;
+        e.dataTransfer.effectAllowed="move";});
+      el.addEventListener("dragover",function(e){e.preventDefault();
+        if(dragEl&&dragEl!==el)el.classList.add("drag-over");});
+      el.addEventListener("dragleave",function(){el.classList.remove("drag-over");});
+      el.addEventListener("drop",function(e){e.preventDefault();
+        el.classList.remove("drag-over");
+        if(!dragEl||dragEl===el)return;
+        var r=el.getBoundingClientRect();
+        box.insertBefore(dragEl,(e.clientY-r.top)>r.height/2?el.nextSibling:el);
+        var names=[].map.call(box.querySelectorAll("[draggable]"),
+          function(x){return x.getAttribute("data-name");});
+        var fd=new FormData();
+        fd.append("action",box.getAttribute("data-drag-action"));
+        fd.append("kind",box.getAttribute("data-drag-kind")||"");
+        fd.append("names",JSON.stringify(names));
+        fetch(location.pathname,{method:"POST",body:fd}).then(function(){
+          location.reload();});
+      });
+    });
+  });
+})();
+})();</script>"""
 
 
 def page(title, ledger, body, tab="", ledger_html=None, title_extra=""):
@@ -4372,15 +5258,20 @@ def page(title, ledger, body, tab="", ledger_html=None, title_extra=""):
             "catch(e){document.documentElement.dataset.mode='light';"
             "document.documentElement.dataset.modePref='light';document.documentElement.dataset.amt='cn';"
             "document.documentElement.dataset.amtCat='0'}</script>"
-            f"<title>{esc(title)} - 记账</title><style>{CSS}</style></head><body>"
-            f"<header class=\"topbar\"><div class=\"tb-left\"><div class=\"tb-title\">{esc(title)}</div>"
+            f"<title>{esc(title)} - 记账</title><style>{CSS}</style></head>"
+            # 记一笔首帧就带键盘坞类：一屏锁定/隐藏导航/预留底部空间不等 JS，
+            # 免得键盘先顶在上面、JS 跑完再下移露中间（2026-12-28 用户反馈卡顿）
+            + ('<body class="has-kb-dock">' if tab == "add" else "<body>")
+            + f"<header class=\"topbar\"><div class=\"tb-left\">"
+            + ('<a class="tb-close" href="/" title="不记了，回主页">✕</a>' if tab == "add" else "")
+            + f"<div class=\"tb-title\">{esc(title)}</div>"
             + (title_extra or "")
             + "</div>"
             + (f'<div class="tb-right">{ledger_html}</div>' if ledger_html
                else f"<div class=\"tb-ledger\">{esc(ledger)}</div>")
             + "</header>"
             f"{body}{_foot}"
-            f"{tabbar(tab)}" + KEEP_JS + "</body></html>").encode("utf-8")
+            f"{tabbar(tab)}" + KEEP_JS + POLISH_JS + SHEET_BACK_JS + QK_JS + "</body></html>").encode("utf-8")
 
 
 ALL_LEDGERS = "__all__"  # 账本选择「全部」哨兵值：含隐藏账本（隐藏只是下拉不单独列）
@@ -4573,10 +5464,13 @@ def reimburse_linked(recs, r, status=2):
             and reimburse_status(by_uuid[i]) == status]
 
 
-# ===== 利息关联：利息是独立一笔收入/支出，interest_of 指向借贷主记录 =====
-# 主记录 interest 字段只是镜像（编辑主记录带利息、单独编辑利息同步回主记录）；
-# 余额/统计只算利息行本身，不重复扣主记录的 interest。类别被删自动重建；
-# 利息行被移到其他类别仍是利息（认 interest_of，不认类别名）。
+# ===== 利息关联：0 转账 + 利息成对（挖财式）=====
+# 借贷主记录（本金可为 0，如只还利息记还款 0、利息 350）与利息行成对：
+# 利息是独立一笔收入/支出，interest_of 指向同时间的借贷主记录；
+# 主记录 interest 字段是配对利息的镜像。编辑走借贷页改主记录带利息行，
+# 删除成对一起删。列表/搜索/明细合并显示一笔（还款 −350），不显示 0；
+# 余额/统计只算利息行本身，不重复扣主记录的 interest。
+# 类别被删自动重建；利息行被移到其他类别仍是利息（认 interest_of）。
 INTEREST_CATS = {"收入": ("投资收入", "利息"), "支出": ("投资", "利息支出")}
 
 
@@ -4610,8 +5504,17 @@ def interest_cash_account(main):
 
 
 def linked_interest(recs, main):
-    """挂在主记录上的利息行（interest_of == 主记录 uuid）。"""
-    return [r for r in recs if r.get("interest_of") == main.get("uuid")]
+    """挂在主记录上的利息行（interest_of == 主记录 uuid），按时间排。"""
+    return sorted((r for r in recs if r.get("interest_of") == main.get("uuid")),
+                  key=lambda r: r.get("ts") or "")
+
+
+def paired_interest(recs, main):
+    """与主记录同时间的配对利息行：主记录 interest 镜像对应的那一笔。
+    编辑主记录时 recs 里还是旧主记录，用旧时间配对（主记录改了时间也能找到）。"""
+    old = next((x for x in recs if x["uuid"] == main.get("uuid")), None)
+    pair_ts = (old or main).get("ts")
+    return [r for r in linked_interest(recs, main) if r.get("ts") == pair_ts]
 
 
 def interest_main(recs, r):
@@ -4620,6 +5523,111 @@ def interest_main(recs, r):
     if not mid:
         return None
     return next((x for x in recs if x["uuid"] == mid), None)
+
+
+def is_zero_interest_main(r):
+    """只还/收利息的主记录：借贷本金 0、利息有值（如还款 0 利息 350）。"""
+    return bool(r) and effective_type(r) in LOAN_TYPES and \
+        not dec(r.get("amount") or 0) and bool(r.get("interest"))
+
+
+def loan_counterparty(r):
+    """借贷往来对方账户：借入/收款在 account，借出/还款在 account2。"""
+    if effective_type(r) in ("借入", "收款"):
+        return r.get("account") or ""
+    if effective_type(r) in ("借出", "还款"):
+        return r.get("account2") or ""
+    return ""
+
+
+def principal_candidates(recs, main):
+    """还款/收款可关联的原借入/借出本金（同往来对方、本金>0、时间不晚于本笔）。"""
+    want = {"还款": "借入", "收款": "借出"}.get(effective_type(main))
+    if not want:
+        return []
+    cp = loan_counterparty(main)
+    if not cp:
+        return []
+    out = [x for x in recs if effective_type(x) == want
+           and loan_counterparty(x) == cp and dec(x.get("amount") or 0) > 0
+           and x.get("uuid") != main.get("uuid")
+           and (not main.get("ts") or (x.get("ts") or "") <= main["ts"])]
+    return sorted(out, key=lambda x: x.get("ts") or "", reverse=True)
+
+
+def principal_remaining_map(recs):
+    """每笔借入/借出本金还剩多少未还：已明确关联的还款/收款先抵对应本金，
+    未关联的按时间先后抵最旧本金（FIFO）。只用于选择本金时标未还/默认。"""
+    principals = [x for x in recs if effective_type(x) in ("借入", "借出")
+                  and dec(x.get("amount") or 0) > 0]
+    remain = {x["uuid"]: dec(x.get("amount") or 0) for x in principals}
+    by_uuid = {x["uuid"]: x for x in recs}
+    pays = sorted((x for x in recs if effective_type(x) in ("还款", "收款")
+                   and dec(x.get("amount") or 0) > 0),
+                  key=lambda x: x.get("ts") or "")
+    for pay in pays:  # 明确关联先抵
+        pid = pay.get("principal_of")
+        if pid in remain:
+            remain[pid] = max(dec(0), remain[pid] - dec(pay.get("amount") or 0))
+    for pay in pays:  # 未关联 FIFO 抵最旧
+        if pay.get("principal_of") in remain:
+            continue
+        want = "借入" if effective_type(pay) == "还款" else "借出"
+        cp = loan_counterparty(pay)
+        left = dec(pay.get("amount") or 0)
+        for pr in sorted((x for x in principals if effective_type(x) == want
+                          and loan_counterparty(x) == cp
+                          and (x.get("ts") or "") <= (pay.get("ts") or "")),
+                         key=lambda x: x.get("ts") or ""):
+            if left <= 0:
+                break
+            take = min(left, remain[pr["uuid"]])
+            remain[pr["uuid"]] -= take
+            left -= take
+    return remain
+
+
+def default_principal(recs, main):
+    """默认关联本金：最近一笔未还清的原借入/借出；都还清则最近一笔。"""
+    cands = principal_candidates(recs, main)
+    if not cands:
+        return None
+    remain = principal_remaining_map(recs)
+    for x in cands:  # 已按时间倒序
+        if remain.get(x["uuid"], dec(0)) > dec("0.005"):
+            return x
+    return cands[0]
+
+
+def principal_record(recs, r):
+    """本笔（还款/收款/0 利息主记录）关联的原借入/借出本金。"""
+    pid = (r or {}).get("principal_of")
+    if not pid:
+        return None
+    return next((x for x in recs if x["uuid"] == pid), None)
+
+
+def linked_principal_records(recs, principal):
+    """挂在某笔本金上的还款/收款（含只还利息的 0 主记录），按时间排。"""
+    return sorted((x for x in recs
+                   if x.get("principal_of") == principal.get("uuid")),
+                  key=lambda x: x.get("ts") or "")
+
+
+def merged_display_rows(rows):
+    """列表合并显示：0 本金主记录显示利息金额（还款 −350），
+    同列表里的配对利息行不再重复出一行；只有利息行时原样显示。
+    只改显示副本，不改数据；汇总仍按原 rows 算。"""
+    _zero_ids = {r["uuid"] for r in rows if is_zero_interest_main(r)}
+    out = []
+    for r in rows:
+        if r.get("interest_of") in _zero_ids:
+            continue
+        if r["uuid"] in _zero_ids:
+            out.append(dict(r, amount=abs(r.get("interest") or 0)))
+        else:
+            out.append(r)
+    return out
 
 
 def _interest_row(main, existing=None):
@@ -4653,8 +5661,9 @@ def _interest_row(main, existing=None):
 
 
 def sync_interest_for_main(main, recs):
-    """编辑/新建主记录后同步利息行：有利息建/改利息行，清掉利息删利息行。"""
-    linked = linked_interest(recs, main)
+    """编辑/新建主记录后同步同时间配对利息行：有利息建/改，清掉利息删配对行。
+    挂在本金上的不同时间历史利息（如分期付息）不受编辑本金影响。"""
+    linked = paired_interest(recs, main)
     if main.get("interest"):
         if linked:
             for ex in linked:
@@ -4671,9 +5680,15 @@ def sync_interest_for_main(main, recs):
 
 
 def sync_main_for_interest(row, recs):
-    """单独编辑利息行后同步主记录 interest 镜像（金额为准）。"""
+    """单独编辑利息行后同步主记录 interest 镜像（金额为准）。
+    只有与主记录同时间的配对利息才进镜像；分期付息等历史利息
+    只挂关联，改它不动本金记录的 interest 字段。"""
     main = interest_main(recs, row)
     if main:
+        old_row = next((x for x in recs if x["uuid"] == row["uuid"]), None)
+        if row.get("ts") != main.get("ts") and \
+                (old_row or {}).get("ts") != main.get("ts"):
+            return
         _exp_typ = "支出" if interest_is_expense(main) else "收入"
         _signed = row.get("amount") if row.get("type") == _exp_typ \
             else -(row.get("amount") or 0)
@@ -4780,7 +5795,10 @@ def record_row(r, show_ledger=False, refunds=None):
     _member = esc(r.get("member", ""))
     led = (f'<td class="c-ledger">{esc(r["ledger"])}{"（已隐藏）" if r["ledger"] in hidden_ledgers() else ""}</td>'
            if show_ledger else "")
-    return (f'<tr class="{cls}" data-href="/record?id={r["uuid"]}" '
+    _sel_exp = exp_amount(r) if r["type"] == "支出" else ZERO
+    _sel_inc = dec(r["amount"]) if r["type"] == "收入" else ZERO
+    return (f'<tr class="{cls}" data-href="/record?id={r["uuid"]}" data-sel="1" '
+            f'data-exp="{_sel_exp:.2f}" data-inc="{_sel_inc:.2f}" '
             f'onclick="location.href=this.dataset.href" title="点行查看">'
             f'<td class="c-date">{esc(r["ts"])}</td>{led}<td class="c-type">{esc(effective_type(r))}</td>'
             f'<td class="c-cat amt-cat-title {cls}">{esc(cat)}</td><td class="num c-amt">{_amt_cell}</td>'
@@ -4826,7 +5844,10 @@ def rec_card(r, show_ledger=False, refunds=None):
             note += (f' <a class="small" href="/edit?id={esc(_rf["uuid"])}" onclick="event.stopPropagation()">'
                      f'退款 ¥{money(_rf["amount"])}</a>')
     tags_html = "".join(f'<span class="tag-pill">{esc(t)}</span>' for t in (r.get("tags") or []))
-    return (f'<div class="rec-card" role="link" tabindex="0" title="点卡片查看" '
+    _sel_exp = exp_amount(r) if r["type"] == "支出" else ZERO
+    _sel_inc = dec(r["amount"]) if r["type"] == "收入" else ZERO
+    return (f'<div class="rec-card" role="link" tabindex="0" title="点卡片查看" data-sel="1" '
+            f'data-exp="{_sel_exp:.2f}" data-inc="{_sel_inc:.2f}" '
             f'onclick="location.href=\'/record?id={r["uuid"]}\'" '
             f'onkeydown="if(event.key===\'Enter\')location.href=\'/record?id={r["uuid"]}\'">'
             f'<div class="dot" style="background:{cat_color(cat)}">{esc(dot)}</div>'
@@ -4838,16 +5859,27 @@ def rec_card(r, show_ledger=False, refunds=None):
             f'<div class="d">{esc(r["ts"][:16])}</div></div></div>')
 
 
-def table(recs, show_ledger=False):
+def table(recs, show_ledger=False, toolbar_left="", toolbar_extra="", toolbar_below=""):
     if not recs:
-        return '<div class="empty">这段时间还没有记录<br><a class="small" href="/add">记一笔</a></div>'
+        _bar = ('<div class="list-toolbar">'
+                + (f'<span class="muted">{toolbar_left}</span>' if toolbar_left else "")
+                + '<span class="sp"></span>' + toolbar_extra + '</div>'
+                if toolbar_extra else "")
+        return _bar + toolbar_below + '<div class="empty">这段时间还没有记录<br><a class="small" href="/add">记一笔</a></div>'
     rm = refund_map(recs)
     head = ("<tr><th class=\"c-date\">日期</th>" + ("<th class=\"c-ledger\">账本</th>" if show_ledger else "") +
             "<th class=\"c-type\">类型</th><th class=\"c-cat\">分类</th><th class=\"num c-amt\">金额</th>"
             "<th class=\"c-acct\">账户</th><th class=\"c-note\">备注</th>"
             "<th class=\"hide-m c-member\">使用人</th><th class=\"c-ops\"></th></tr>")
-    return ('<table class="rec-table">' + head + "".join(record_row(r, show_ledger, rm) for r in recs) + "</table>"
-            '<div class="rec-cards">' + "".join(rec_card(r, show_ledger, rm) for r in recs) + "</div>")
+    _disp = merged_display_rows(recs)
+    # 一行小工具栏：左笔数、右「日期范围/勾选」小胶囊，不单独占行（2026-12-24 用户选 A）
+    _bar = ('<div class="list-toolbar">'
+            + (f'<span class="muted">{toolbar_left}</span>' if toolbar_left else "")
+            + '<span class="sp"></span>' + toolbar_extra
+            + '<button type="button" class="sel-toggle">勾选</button></div>')
+    return (_bar + toolbar_below
+            + '<table class="rec-table">' + head + "".join(record_row(r, show_ledger, rm) for r in _disp) + "</table>"
+            '<div class="rec-cards">' + "".join(rec_card(r, show_ledger, rm) for r in _disp) + "</div>")
 
 
 class _BadRequest(Exception):
@@ -4938,6 +5970,125 @@ def _serialized(fn):
     return wrapper
 
 
+def _orphan_section(recs, cats_cfg):
+    """类别设置页「不在类别表里的类别」一节：列出+加回+迁移。"""
+    orphans = orphan_cats(recs)
+    head = '<div class="grp-title">不在类别表里的类别</div>'
+    if not orphans:
+        return head + '<div class="list-card"><div class="app-row">' \
+            '<span class="mid"><span class="nm">没有</span>' \
+            '<span class="sub" style="display:block">记录的类别都在类别表里</span></span></div></div>'
+    labels = {"expense": "支出", "income": "收入", "transfer": "转账"}
+    rows = ""
+    for kind, big, sub, n, amt in orphans:
+        d = cats_cfg.get(kind) if kind == "expense" else cat_dict(kind, cats_cfg.get(kind))
+        opts = "".join(
+            f'<option value="{esc(g)}|{esc(s)}">{esc(g)} / {esc(s)}</option>'
+            for g, subs in (d or {}).items() for s in (subs or []))
+        rows += (
+            '<div class="list-card" style="padding:10px 14px">'
+            f'<div><b>{labels[kind]} · {esc(big)} / {esc(sub) or "(空)"}</b>'
+            f'<span class="cnt"> {n} 笔 · ¥{amt:,.2f}</span></div>'
+            '<form method="post" action="/settings/cats" style="display:inline">'
+            '<input type="hidden" name="action" value="orphan_add_back">'
+            f'<input type="hidden" name="kind" value="{kind}">'
+            f'<input type="hidden" name="big" value="{esc(big)}">'
+            f'<input type="hidden" name="sub" value="{esc(sub)}">'
+            '<button type="submit">加回类别表</button></form> '
+            '<form method="post" action="/settings/cats" style="display:inline">'
+            '<input type="hidden" name="action" value="orphan_migrate">'
+            f'<input type="hidden" name="kind" value="{kind}">'
+            f'<input type="hidden" name="big" value="{esc(big)}">'
+            f'<input type="hidden" name="sub" value="{esc(sub)}">'
+            f'<select name="target" aria-label="迁移到">{opts}</select>'
+            '<button type="submit">迁移到</button></form></div>')
+    return head + rows + '<p class="grp-note">删类别/恢复默认/清除自加只改类别表，' \
+        '记录上的类别还在，就会列在这里。加回类别表不动记录；迁移会把这些记录' \
+        '批量改到目标类别（迁前自动备份）。</p>'
+
+
+def search_filter(recs, get):
+    """搜索筛选（搜索页与搜索结果导出共用同一口径）。返回 (rows, 参数dict)。"""
+    q = get("q", "")
+    ledger = get("ledger", "") or ALL_LEDGERS
+    rb = get("rb", "")
+    refund_only = get("refund", "") == "1"
+    no_refund = get("norefund", "") == "1"
+    stats_excl = get("statsexcl", "") == "1"
+    attach_only = get("attach", "") == "1"
+    _cat_raw = get("cat", "")
+    _cat_ent = parse_entity(_cat_raw) if _cat_raw else None
+    if _cat_ent and _cat_ent.get("kind") != "category":
+        _cat_ent = None
+        _cat_raw = ""
+    _ent_raw = get("ent", "")
+    _ent = parse_entity(_ent_raw) if _ent_raw else None
+    if _ent and (_ent.get("kind") not in ENTITY_KINDS
+                 or (not _ent.get("name") and _ent.get("kind") != "member")):
+        _ent = None
+        _ent_raw = ""
+    _t = get("type", "")
+    start = get("start", "")
+    end = get("end", "")
+    rows = recs
+    if ledger != ALL_LEDGERS:
+        rows = [r for r in rows if r["ledger"] == ledger]
+    if _t:
+        if _t == "借贷":
+            rows = [r for r in rows if effective_type(r) in LOAN_TYPES]
+        else:
+            rows = [r for r in rows if effective_type(r) == _t]
+    if start:
+        rows = [r for r in rows if r.get("ts", "")[:10] >= start]
+    if end:
+        rows = [r for r in rows if r.get("ts", "")[:10] <= end]
+    if _cat_ent:
+        rows = [r for r in rows if _rec_matches(r, _cat_ent)]
+    if _ent:
+        rows = [r for r in rows if _rec_matches(r, _ent)]
+    if refund_only:
+        rows = [r for r in rows if is_refund(r)]
+    if no_refund:
+        rows = [r for r in rows if not is_refund(r)]
+    if stats_excl:
+        # 统计页下钻：同统计口径，剔除待报销/已报销支出与报销款收入
+        rows = [r for r in rows if not stats_excluded(r)]
+    if attach_only:
+        rows = [r for r in rows if r.get("attachments")]
+    if rb == "1":
+        rows = [r for r in rows if reimburse_status(r) == 1]
+    elif rb == "2":
+        rows = [r for r in rows if reimburse_status(r) == 2]
+    elif rb == "any":
+        rows = [r for r in rows if r.get("reimburse")]
+    if q:
+        try:
+            qamt = Decimal(q)  # 不能用 dec()：非数字会被当 0，误匹配零本金记录
+        except Exception:
+            qamt = None
+        ql = q.lower()
+        rows = [r for r in rows
+                if ql in (effective_type(r) +
+                          (" 借贷" if effective_type(r) in LOAN_TYPES else "") +
+                          (" 退款" if is_refund(r) else "") +
+                          (" 附件" if r.get("attachments") else "") +
+                          (" 利息" if r.get("interest") or r.get("interest_of") else "") +
+                          (r.get("note") or "") + (r.get("merchant") or "") +
+                          " ".join(r.get("tags") or []) +
+                          (r.get("cat1") or "") + (r.get("cat2") or "") +
+                          (r.get("member") or "") + (r.get("account") or "") +
+                          (r.get("account2") or "")).lower()
+                or (qamt is not None and (abs(dec(r["amount"]) - qamt) < EPS
+                    or (r.get("interest") is not None
+                        and abs(dec(r["interest"]) - qamt) < EPS)))]
+    rows = sorted(rows, key=lambda r: (r["ts"], r.get("updated_at") or r["ts"]), reverse=True)
+    return rows, {"q": q, "ledger": ledger, "rb": rb, "refund_only": refund_only,
+                  "no_refund": no_refund, "stats_excl": stats_excl,
+                  "attach_only": attach_only, "cat_raw": _cat_raw,
+                  "cat_ent": _cat_ent, "ent_raw": _ent_raw, "ent": _ent,
+                  "type": _t, "start": start, "end": end}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         try:
@@ -4996,6 +6147,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @_serialized
     def do_GET(self):
+        maybe_reload_config()
         _p = urlparse(self.path).path
         if (_p == "/month" or _p.startswith("/settings/sync")) \
                 and "confirm_delete=" not in self.path \
@@ -5087,7 +6239,14 @@ class Handler(BaseHTTPRequestHandler):
         lrecs = recs if is_all else [r for r in recs if r["ledger"] == ledger]
         if not ym:
             ym = months_of(lrecs)[0] if lrecs else datetime.now().strftime("%Y-%m")
-        rows = [r for r in lrecs if r["ts"].startswith(ym)]
+        # 日期范围（2026-12-24）：start/end 同时给定时按区间看，汇总随区间联动
+        _rs, _re = get("start", ""), get("end", "")
+        _range = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", _rs or "")
+                      and re.fullmatch(r"\d{4}-\d{2}-\d{2}", _re or ""))
+        if _range and _rs > _re:
+            _rs, _re = _re, _rs
+        rows = ([r for r in lrecs if _rs <= r["ts"][:10] <= _re] if _range
+                else [r for r in lrecs if r["ts"].startswith(ym)])
         rows.sort(key=lambda r: (r["ts"], r.get("updated_at") or r["ts"]), reverse=True)
         exp = sum(exp_amount(r) for r in rows if r["type"] == "支出")
         refund = sum(dec(r["amount"]) for r in rows if is_refund(r))
@@ -5113,11 +6272,48 @@ class Handler(BaseHTTPRequestHandler):
                  + "".join(f'<a href="/month?ledger={quote(ledger)}&ym={_yy:04d}-{i:02d}"'
                            f'{" class=\"on\"" if i == _mm else ""}>{i}月</a>' for i in range(1, 13))
                  + '</div></div></details>')
-        body = (""
-                f'<div class="hero hero-grid"><div class="hero-main">'
-                f'<div class="k">{ym} · {ledger_label(ledger)} 本月支出</div>'
-                f'<div class="big">¥{money(exp)}</div>'
-                f'<div class="sub">本月收入 <b>¥{money(inc)}</b>　结余 <b>¥{money(inc - exp)}</b>{refund_note}</div>'
+        _sv = next((x for x in recs if x["uuid"] == get("saved", "")), None)
+        _roll = ""
+        if _sv and _sv["type"] == "支出" and _sv["ts"].startswith(ym) \
+                and (is_all or _sv["ledger"] == ledger):
+            _from = exp - exp_amount(_sv)
+            _roll = f' class="big roll-num" data-from="{_from:.2f}" data-to="{exp:.2f}"'
+        # 环比胶囊：本月支出比上月多/少（区间模式不显示）
+        _mom = ""
+        if not _range:
+            _py, _pm = (_yy - 1, 12) if _mm == 1 else (_yy, _mm - 1)
+            _pym = f"{_py:04d}-{_pm:02d}"
+            _pexp = sum(exp_amount(r) for r in lrecs
+                        if r["type"] == "支出" and r["ts"].startswith(_pym))
+            if _pexp > 0 and exp != _pexp:
+                _diff = exp - _pexp
+                _mom = (f'<span class="mom-pill {"up" if _diff > 0 else "down"}">'
+                        f'比上月{"多" if _diff > 0 else "少"} ¥{money(abs(_diff))}</span>')
+        _hero_k = (f'{_rs} ~ {_re} · {ledger_label(ledger)} 区间支出' if _range
+                   else f'{ym} · {ledger_label(ledger)} 本月支出')
+        _range_form = (
+            f'<form class="range-form" id="rangeForm" method="get" action="/month" hidden>'
+            f'<input type="hidden" name="ledger" value="{esc(ledger)}">'
+            f'<input type="date" name="start" value="{esc(_rs)}" required>'
+            f'<span class="muted">至</span>'
+            f'<input type="date" name="end" value="{esc(_re)}" required>'
+            f'<button type="submit">查看区间</button></form>')
+        _range_btn = (
+            (f'<a class="tool-pill range-chip" title="回到本月" '
+             f'href="/month?ledger={quote(ledger)}&ym={ym}">{_rs[5:]} ~ {_re[5:]} ✕</a>')
+            if _range else "")
+        _range_btn += '<button type="button" class="tool-pill range-toggle">日期范围</button>'
+        _exp_ledger = "" if is_all else ledger
+        _exp_q = (f"page=1&scope=range&start={_rs}&end={_re}&ledger={quote(_exp_ledger)}"
+                  if _range else
+                  f"page=1&scope=month&ym={ym}&ledger={quote(_exp_ledger)}")
+        _range_btn += (f'<a class="tool-pill" title="导出当前{"区间" if _range else "月"} Excel" '
+                       f'href="/export?{_exp_q}">导出</a>')
+        body = (saved_toast(recs, get("saved", ""))
+                + f'<div class="hero hero-grid"><div class="hero-main">'
+                f'<div class="k">{_hero_k}{_mom}</div>'
+                f'<div{_roll or " class=\"big\""}>¥{money(exp)}</div>'
+                f'<div class="sub">{"区间" if _range else "本月"}收入 <b>¥{money(inc)}</b>　结余 <b>¥{money(inc - exp)}</b>{refund_note}</div>'
                 f'<div class="note">借入/收款 {money(other_in)}，借出/还款 {money(other_out)}（不计入收/支）</div></div>'
                 f'<div class="hero-side">'
                 f'<div><span>本月收入</span><b>¥{money(inc)}</b></div>'
@@ -5127,7 +6323,9 @@ class Handler(BaseHTTPRequestHandler):
                 f'<div class="quick"><a href="/billing">按账单月</a><a href="/search">搜索</a>'
                 f'<a href="/reimburse">报销管理</a>'
                 f'<a href="/stats?ledger={quote(ledger)}&ym={ym}">本月统计</a></div>'
-                f"<p class=\"muted\">{len(rows)} 笔</p>" + table(rows, show_ledger=is_all))
+                + table(rows, show_ledger=is_all,
+                        toolbar_left=f"{len(merged_display_rows(rows))} 笔",
+                        toolbar_extra=_range_btn, toolbar_below=_range_form))
         self._send(page("明细", "", body, tab="month", title_extra=_pick,
                         ledger_html=ledger_topbar("/month", recs, ledger,
                                                   keep={"ym": ym}, allow_all=True)))
@@ -5390,7 +6588,8 @@ class Handler(BaseHTTPRequestHandler):
                                   + (f'<span class="n">{n}</span>' if n else "")
                                   + "</div>" for k, v, n, c in metrics)
                         + "</div></div>")
-            listing = f'<p class="muted">{len(rows)} 笔 · 点卡片查看</p>' + table(rows, show_ledger=True)
+            listing = table(rows, show_ledger=True,
+                            toolbar_left=f"{len(rows)} 笔 · 点卡片查看")
         else:
             hint = ("当前筛选下没有记录，改一下筛选看看" if (typ or member)
                     else "这个周期没有记录，换个月份或回列表选其他账户")
@@ -5411,8 +6610,6 @@ class Handler(BaseHTTPRequestHandler):
         # ---- 统计 ----
     def _stats(self, recs, get):
         ledger = get("ledger", default_ledger())
-        _cat1_filter = get("cat1", "")
-        _cat2_filter = get("cat2", "")
         lrecs = recs if ledger == ALL_LEDGERS else [r for r in recs if r["ledger"] == ledger]
         # 统计不算报销：剔除待报销/已报销支出与报销款收入（待报销卡单独算，见下）
         _pend_all = [r for r in lrecs if r["type"] == "支出" and reimburse_status(r) == 1]
@@ -5509,6 +6706,16 @@ class Handler(BaseHTTPRequestHandler):
         _period_qs = (f"mode=custom&sel={custom_sel}"
                       f"&start={_cs.isoformat()}&end={_ce.isoformat()}"
                       if is_custom else f"y={y_param}&m={month_param}")
+        # 分类下钻到搜索页的日期范围（与本期一致；全部年份不带日期）
+        if is_custom:
+            _drill_qs = f"&start={_cs.isoformat()}&end={_ce.isoformat()}"
+        elif is_all_years:
+            _drill_qs = ""
+        elif is_year:
+            _drill_qs = f"&start={year}-01-01&end={year}-12-31"
+        else:
+            _drill_qs = (f"&start={year}-{month:02d}-01"
+                         f"&end={year}-{month:02d}-{calendar.monthrange(year, month)[1]:02d}")
         # 趋势：全年模式固定12月柱、不显示切换；月份模式才显示月/周/天切换，
         # 月=该月全月逐日双柱，周=按周双柱，天=日历方块。月份模式默认天格子。
         _trend_raw = get("trend", "")
@@ -5538,63 +6745,12 @@ class Handler(BaseHTTPRequestHandler):
             elif r["type"] == "收入":
                 e[1] += dec(r["amount"])
         _cat1_total = {}
-        _cat1_sub = {}  # cat1 -> {cat2 -> amount}
-        _sorted_c1 = []
-        cat_rows_html = ""
         for r in lrecs:
             if in_period(r) and r["type"] == "支出":
-                if _cat1_filter and r.get("cat1") != _cat1_filter:
-                    continue
-                if _cat2_filter and r.get("cat2") != _cat2_filter:
-                    continue
                 _c1 = r.get("cat1") or "未分类"
-                _c2 = r.get("cat2") or ""
-                _amt = exp_amount(r)
-                _cat1_total[_c1] = _cat1_total.get(_c1, ZERO) + _amt
-                _cat1_sub.setdefault(_c1, {})
-                _cat1_sub[_c1][_c2] = _cat1_sub[_c1].get(_c2, ZERO) + _amt
+                _cat1_total[_c1] = _cat1_total.get(_c1, ZERO) + exp_amount(r)
         cat_total = sum(_cat1_total.values()) or ONE
-        cat_max = max(_cat1_total.values()) if _cat1_total else ZERO
-        _sorted_c1 = sorted(_cat1_total.items(), key=lambda kv: -kv[1])
         _pal = ["#f97316", "#14b8a6", "#3b82f6", "#a855f7", "#ec4899", "#eab308", "#22c55e", "#64748b"]
-        def _dot(s, _cache={}):
-            """按类别名稳定取色：同一类别每次渲染颜色一致。"""
-            if not s:
-                return _pal[0]
-            if s not in _cache:
-                import hashlib as _hl
-                _cache[s] = _pal[int(_hl.md5(s.encode("utf-8")).hexdigest(), 16) % len(_pal)]
-            return _cache[s]
-        for _i, (_c1, _tot) in enumerate(_sorted_c1):
-            _open = " open" if _i == 0 else ""
-            _pc1 = _tot / cat_total * 100
-            _max_sub = max(_cat1_sub[_c1].values()) if _cat1_sub[_c1] else ZERO
-            _sub_html = "".join(
-                f'<tr class="cat-row cat-sub"><td style="padding-left:28px;border:none">'
-                f'<div style="display:flex;align-items:center;gap:8px">'
-                f'<span style="width:8px;height:8px;border-radius:50%;background:{_dot(_c1 + _c2)}"></span>'
-                f'<a href="/stats?ledger={quote(ledger)}&{_period_qs}&cat1={quote(_c1)}&cat2={quote(_c2)}#catViewList" '
-                f'style="text-decoration:none;color:inherit;flex:1">{esc(_c2)}</a>'
-                f'<div class="bar-wrap" style="flex:1"><div class="bar exp" '
-                f'style="width:{(v / _max_sub * 100) if _max_sub else 0:.1f}%"></div></div></div></td>'
-                f'<td class="num" style="border:none"><a href="/stats?ledger={quote(ledger)}&{_period_qs}&cat1={quote(_c1)}&cat2={quote(_c2)}#catViewList" '
-                f'style="text-decoration:none;color:inherit">¥{money(v)}</a>'
-                f'<br><span class="muted">{(v / _tot * 100) if _tot else 0:.1f}%</span></td></tr>'
-                for _c2, v in sorted(_cat1_sub[_c1].items(), key=lambda kv: -kv[1]))
-            cat_rows_html += (
-                f'<details class="cat-group"{_open}>'
-                f'<summary class="cat-group-summary">'
-                f'<span><span class="cat-dot" style="background:{_dot(_c1)}"></span>'
-                f'<a href="/stats?ledger={quote(ledger)}&{_period_qs}&cat1={quote(_c1)}#catViewList" '
-                f'style="text-decoration:none;color:inherit">{esc(_c1)}</a></span>'
-                f'<span class="cat-group-amt">¥{money(_tot)}'
-                f'<span class="muted cat-group-pc">{_pc1:.1f}%</span></span>'
-                f'</summary>'
-                f'<div class="bar-wrap" style="margin:2px 0 6px 20px"><div class="bar exp" '
-                f'style="width:{(_tot / cat_max * 100) if cat_max else 0:.1f}%"></div></div>'
-                f'<table><tr style="display:none"><th></th><th></th></tr>{_sub_html}</table>'
-                f'</details>'
-            )
         # 标签支出（本月，按“标签”维度；一条记录有多个标签时全额各算一次）
         tags = {}
         for r in lrecs:
@@ -5608,23 +6764,12 @@ class Handler(BaseHTTPRequestHandler):
             f"<div class=\"bar-wrap\"><div class=\"bar exp\" style=\"width:{(v / tag_max * 100) if tag_max else 0:.1f}%\"></div></div></td>"
             f"<td class=\"num\">{money(v)}<br><span class=\"muted\">{v / tag_total * 100:.1f}%</span></td></tr>"
             for t, v in sorted(tags.items(), key=lambda kv: -kv[1]))
-        # 商家支出（本月前 10，按“商家”维度）
-        merchs = {}
-        for r in lrecs:
-            if in_period(r) and r["type"] == "支出" and (r.get("merchant") or ""):
-                merchs[r["merchant"]] = merchs.get(r["merchant"], ZERO) + exp_amount(r)
-        merch_total = sum(merchs.values()) or ONE
-        merch_max = max(merchs.values()) if merchs else ZERO
-        mchrows = "".join(
-            f"<tr class=\"cat-row\"><td>{esc(m)}<div class=\"bar-wrap\">"
-            f"<div class=\"bar\" style=\"width:{(v / merch_max * 100) if merch_max else 0:.1f}%\"></div></div></td>"
-            f"<td class=\"num\">{money(v)}<br><span class=\"muted\">{v / merch_total * 100:.1f}%</span></td></tr>"
-            for m, v in sorted(merchs.items(), key=lambda kv: -kv[1])[:10])
         # 支出趋势（近 12 个月，纯 CSS 柱状图）
         months12 = sorted(by_month.items())[-12:]
         tmax = max((v[0] for _, v in months12), default=ZERO) or ONE
         trend = ('<div class="trend">' + "".join(
-            f'<div class="col"><div class="bar" style="height:{v[0] / tmax * 100:.1f}%"></div>'
+            f'<div class="col" data-tip="{m} 支出 ¥{money(v[0])} · 收入 ¥{money(v[1])}">'
+            f'<div class="bar" style="height:{v[0] / tmax * 100:.1f}%"></div>'
             f'<div class="lbl">{m[5:7]}月</div></div>' for m, v in months12) + "</div>")
         # 当月摘要卡 + 月卡（本月支出大卡：橙色渐变 + 大字金额）
         if is_custom:
@@ -5637,15 +6782,105 @@ class Handler(BaseHTTPRequestHandler):
         else:
             m_exp, m_inc = by_month.get(ym, [ZERO, ZERO])
         m_refund = sum(dec(r["amount"]) for r in lrecs if in_period(r) and is_refund(r))
+        # 支出原额：普通支出原额合计，退款行不计入也不抵减（环比/日均/推算用；
+        # 摘要大字仍是含退款的净额 m_exp）。lrecs 已剔除报销口径。
+        m_exp_gross = sum((dec(r["amount"]) for r in lrecs
+                           if in_period(r) and r["type"] == "支出" and not is_refund(r)), ZERO)
         refund_note = f"（含退款 ¥{money(m_refund)}）" if m_refund else ""
         _pend_amt = sum(dec(r["amount"]) for r in _pend_all if in_period(r))
         if _pend_amt:
             refund_note += f"（支出不含待报销 ¥{money(_pend_amt)}）"
+        # ---- 环比与日均：上一周期（月比上月、年比上一年、自选比紧邻等长上一段）----
+        if is_custom:
+            _cur_s, _cur_e = _cs, _ce
+            _span_d = (_ce - _cs).days + 1
+            _prev_e = _cs - timedelta(days=1)
+            _prev_s = _prev_e - timedelta(days=_span_d - 1)
+            _prev_word = "上一段"
+        elif is_all_years:
+            _dates = sorted(r["ts"][:10] for r in lrecs if r.get("ts") and len(r["ts"]) >= 10)
+            _cur_s = _parse_d(_dates[0]) if _dates else _today
+            _cur_e = _today
+            _prev_s = _prev_e = None
+            _prev_word = ""
+        elif is_year:
+            _cur_s, _cur_e = date(year, 1, 1), date(year, 12, 31)
+            _prev_s, _prev_e = date(year - 1, 1, 1), date(year - 1, 12, 31)
+            _prev_word = "上一年"
+        else:
+            _cur_s = date(year, month, 1)
+            _cur_e = date(year, month, calendar.monthrange(year, month)[1])
+            _prev_e = _cur_s - timedelta(days=1)
+            _prev_s = date(_prev_e.year, _prev_e.month, 1)
+            _prev_word = "上月"
+        def _range_sums(_s, _e):
+            _exp = _inc = ZERO
+            if _s and _e:
+                for r in lrecs:
+                    if _s.isoformat() <= (r.get("ts") or "")[:10] <= _e.isoformat():
+                        if r["type"] == "支出" and not is_refund(r):
+                            _exp += dec(r["amount"])  # 原额口径，同 m_exp_gross
+                        elif r["type"] == "收入":
+                            _inc += dec(r["amount"])
+            return _exp, _inc
+        def _cmp_txt(_cur, _prev, _word):
+            _diff = _cur - _prev
+            _dir = "多" if _diff > 0 else ("少" if _diff < 0 else "持平")
+            if _diff == 0:
+                return f"{_word}与{_prev_word}持平"
+            _pc = f"（{abs(_diff / _prev * 100):.1f}%）" if _prev else "（—）"
+            return f"{_word}比{_prev_word}{_dir} ¥{money(abs(_diff))}{_pc}"
+        if _prev_s:
+            _prev_exp, _prev_inc = _range_sums(_prev_s, _prev_e)
+            _cmp_line = (_cmp_txt(m_exp_gross, _prev_exp, "支出原额")
+                         + (f"（本期退款 ¥{money(m_refund)}）" if m_refund else "")
+                         + "　" + _cmp_txt(m_inc, _prev_inc, "收入"))
+        else:
+            _prev_exp = _prev_inc = ZERO
+            _cmp_line = "全部年份不算环比"
+        # 日均（原额口径）：当前月按已过天数并推算月底，过去月按全月天数；全年/自选按已过/周期天数
+        _full_days = (_cur_e - _cur_s).days + 1
+        if not is_custom and not is_year and not is_all_years and (year, month) == (_now.year, _now.month):
+            _elapsed = _today.day
+            _daily = m_exp_gross / _elapsed if _elapsed else ZERO
+            _daily_line = (f"日均支出原额 ¥{money(_daily)}（已过 {_elapsed} 天）"
+                           f"　按此速度月底约 ¥{money(_daily * _full_days)}")
+        elif _cur_s <= _today <= _cur_e:
+            _elapsed = (_today - _cur_s).days + 1
+            _daily_line = f"日均支出原额 ¥{money(m_exp_gross / _elapsed if _elapsed else ZERO)}（已过 {_elapsed} 天）"
+        else:
+            _daily_line = f"日均支出原额 ¥{money(m_exp_gross / _full_days if _full_days else ZERO)}（共 {_full_days} 天）"
+        if m_refund and not _prev_s:
+            _daily_line += f"（本期退款 ¥{money(m_refund)}）"
         month_card = (
             f'<div class="hero"><div class="k">{period_label} · {esc(ledger_label(ledger))} {period_word}支出</div>'
             f'<div class="big">¥{money(m_exp)}</div>'
-            f'<div class="sub">{period_word}收入 <b>¥{money(m_inc)}</b>　结余 <b>¥{money(m_inc - m_exp)}</b>{refund_note}</div></div>'
+            f'<div class="sub">{period_word}收入 <b>¥{money(m_inc)}</b>　结余 <b>¥{money(m_inc - m_exp)}</b>{refund_note}</div>'
+            f'<div class="cmp">{_cmp_line}<br>{_daily_line}</div></div>'
         )
+        # 净资产变化卡：账户跨账本共用，按全部账本算（不按当前账本筛选），
+        # 口径同账户页 net_assets()。期初=本期开始前一天末，期末=本期结束
+        # （当前期到今天，未来期还没开始则期末=期初、变化 0）。
+        _net_end = min(_cur_e, _today)
+        if _net_end < _cur_s:
+            _net_end = _cur_s - timedelta(days=1)
+        _net_open = net_assets(recs, _cur_s - timedelta(days=1))["net"]
+        _net_close = net_assets(recs, _net_end)["net"]
+        _net_diff = _net_close - _net_open
+        _net_col = "#d92d20" if _net_diff > 0 else ("#22c55e" if _net_diff < 0 else "var(--muted)")
+        _net_sign = "+" if _net_diff > 0 else ("−" if _net_diff < 0 else "")
+        net_card = (
+            '<div class="chart-card"><h3>净资产变化'
+            '<span class="muted" style="font-size:12.5px;font-weight:400;margin-left:8px">全部账本</span></h3>'
+            '<div class="net-grid">'
+            f'<div><span class="k">期初</span><span class="v">¥{money(_net_open)}</span>'
+            f'<span class="d">{(_cur_s - timedelta(days=1)).isoformat()}</span></div>'
+            f'<div><span class="k">变化</span>'
+            f'<span class="v" style="color:{_net_col}">{_net_sign}¥{money(abs(_net_diff))}</span>'
+            f'<span class="d">{period_label}</span></div>'
+            f'<div><span class="k">期末</span><span class="v">¥{money(_net_close)}</span>'
+            f'<span class="d">{_net_end.isoformat()}</span></div>'
+            '</div><div class="trend-hint">口径同账户页：不计入名单的账户不算，待报销计入资产</div></div>')
         pend = _pend_all
         pend_total = sum(dec(r["amount"]) for r in pend)
         pend_line = (f'<a class="pend-card" href="/reimburse"><span class="ic">报</span>'
@@ -5694,7 +6929,7 @@ class Handler(BaseHTTPRequestHandler):
                         elif r["type"] == "收入":
                             _bv[1] += dec(r["amount"])
                 _tick = _lbl if len(_buckets) <= 14 or _i % max(1, len(_buckets) // 12) == 0 else ""
-                _m12.append((f"{_bs.isoformat()} ~ {_be.isoformat()}", _bv, _tick))
+                _m12.append((f"{_bs.isoformat()} ~ {_be.isoformat()}", _bv, _tick, _bs, _be))
             _trend_title = f"{period_label} 收支趋势"
         elif is_all_years:
             # 全部年份：逐年双柱
@@ -5703,17 +6938,19 @@ class Handler(BaseHTTPRequestHandler):
                 _yv2 = [v for k, v in by_month.items() if k.startswith(str(_yy))]
                 _m12.append((f"{_yy}年",
                              [sum((v[0] for v in _yv2), ZERO), sum((v[1] for v in _yv2), ZERO)],
-                             str(_yy)))
+                             str(_yy), date(_yy, 1, 1), date(_yy, 12, 31)))
             _trend_title = "历年收支趋势"
         elif trend_mode == "month" and is_year:
             # 全年：12 个月柱
-            _m12 = [(f"{year}-{_i:02d}", by_month.get(f"{year}-{_i:02d}", [ZERO, ZERO]), f"{_i}月")
+            _m12 = [(f"{year}-{_i:02d}", by_month.get(f"{year}-{_i:02d}", [ZERO, ZERO]), f"{_i}月",
+                     date(year, _i, 1), date(year, _i, calendar.monthrange(year, _i)[1]))
                     for _i in range(1, 13)]
             _trend_title = f"{year}年各月收支趋势"
         elif trend_mode == "month":
             # 月图（月份模式）：该月全月逐日双细柱，日期隔5标
             _m12 = [(f"{ym}-{_d:02d}", _by_day.get(_d, [ZERO, ZERO]),
-                     str(_d) if _d == 1 or _d % 5 == 0 or _d == _ndays else "")
+                     str(_d) if _d == 1 or _d % 5 == 0 or _d == _ndays else "",
+                     date(year, month, _d), date(year, month, _d))
                     for _d in range(1, _ndays + 1)]
             _trend_title = f"{ym} 收支趋势"
         else:
@@ -5723,13 +6960,20 @@ class Handler(BaseHTTPRequestHandler):
                 _end = min(_start + 6, _ndays)
                 _wv = [sum((_by_day.get(_d, [ZERO, ZERO])[_j] for _d in range(_start, _end + 1)), ZERO)
                        for _j in range(2)]
-                _m12.append((f"{ym} 第{_w}周（{_start}-{_end}日）", _wv, f"第{_w}周"))
+                _m12.append((f"{ym} 第{_w}周（{_start}-{_end}日）", _wv, f"第{_w}周",
+                             date(year, month, _start), date(year, month, _end)))
             _trend_title = f"{ym} 收支趋势"
-        _tmax = max([max(v) for _, v, _ in _m12], default=ZERO) or ONE
+        _tmax = max([max(v) for _, v, _, _, _ in _m12], default=ZERO) or ONE
+        # 累计结余（逐段累计收入-支出净额，末点=本期结余）；折线单独缩放
+        _cum = []
+        _run = ZERO
+        for _m, _v, _tick, _bs2, _be2 in _m12:
+            _run += _v[1] - _v[0]
+            _cum.append(_run)
         _W, _H, _base = 720, 230, 196
         _step = _W / max(len(_m12), 1)
         _bars = ""
-        for _i, (_m, _v, _tick) in enumerate(_m12):
+        for _i, (_m, _v, _tick, _bs2, _be2) in enumerate(_m12):
             if len(_m12) <= 12:
                 _x = _i * _step + _step * 0.16
                 _bw = _step * 0.3
@@ -5740,18 +6984,50 @@ class Handler(BaseHTTPRequestHandler):
                 _gap = 1.5
                 _x = _i * _step + (_step - _bw * 2 - _gap) / 2
                 _rx = 1.5
+            _seg = ""
             for _j, _val in enumerate(_v):
                 _h = max(_val, 0) / _tmax * 158
                 if _h > 0:
                     _h = max(_h, 2)
                 _col = "var(--primary)" if _j == 0 else "#22c55e"
-                _bars += (f'<rect x="{_x + _j * (_bw + _gap):.1f}" y="{_base - _h:.1f}" width="{_bw:.1f}" '
-                          f'height="{_h:.1f}" rx="{_rx}" fill="{_col}"><title>{_m} '
-                          f'{"支出" if _j == 0 else "收入"} ¥{money(_val)}</title></rect>')
+                _seg += (f'<rect x="{_x + _j * (_bw + _gap):.1f}" y="{_base - _h:.1f}" width="{_bw:.1f}" '
+                         f'height="{_h:.1f}" rx="{_rx}" fill="{_col}"></rect>')
+                # 数值直接标注（tufte，2026-12-28）：桶少时柱顶标紧凑金额，不用悬停猜
+                if len(_m12) <= 12 and _val > 0:
+                    _av = abs(_val)
+                    _vt = (f"{_av / 10000:.1f}".rstrip("0").rstrip(".") + "万"
+                           if _av >= 10000 else f"{_av:.0f}")
+                    _seg += (f'<text x="{_x + _j * (_bw + _gap) + _bw / 2:.1f}" '
+                             f'y="{max(_base - _h - 5, 12):.1f}" font-size="11.5" '
+                             f'text-anchor="middle" fill="var(--muted)">{_vt}</text>')
+            _bars += (f'<a href="/search?ledger={quote(ledger)}&start={_bs2.isoformat()}&end={_be2.isoformat()}">'
+                      f'<title>{_m} 支出 ¥{money(_v[0])} 收入 ¥{money(_v[1])}，点看明细</title>'
+                      f'<rect x="{_i * _step:.1f}" y="0" width="{_step:.1f}" height="{_base}" fill="transparent"></rect>'
+                      + _seg + '</a>')
             if _tick:
                 _bars += (f'<text x="{_x + _bw + _gap / 2:.1f}" y="{_base + 20}" '
                           f'font-size="13" text-anchor="middle" '
                           f'fill="var(--muted)">{_tick}</text>')
+        _cum_svg = ""
+        if _cum:
+            _cmin = min([ZERO] + _cum)
+            _cmax = max([ZERO] + _cum)
+            if _cmax == _cmin:
+                _cmax = _cmin + ONE
+            def _cy(_v):
+                return (_base - 6) - (_v - _cmin) / (_cmax - _cmin) * (_base - 24)
+            _pts = " ".join(f"{_i * _step + _step / 2:.1f},{_cy(_v):.1f}"
+                            for _i, _v in enumerate(_cum))
+            _zero = (f'<line x1="0" y1="{_cy(ZERO):.1f}" x2="{_W}" y2="{_cy(ZERO):.1f}" '
+                     f'stroke="var(--muted)" stroke-dasharray="4 4" opacity="0.5" '
+                     f'pointer-events="none"/>') if _cmin < 0 else ""
+            _cum_svg = (_zero
+                        + f'<polyline points="{_pts}" fill="none" stroke="#3b82f6" '
+                          f'stroke-width="2.5" stroke-linejoin="round" pointer-events="none">'
+                          f'<title>累计结余末点 ¥{money(_cum[-1])}</title></polyline>'
+                        + "".join(f'<circle cx="{_i * _step + _step / 2:.1f}" cy="{_cy(_v):.1f}" '
+                                  f'r="3" fill="#3b82f6" pointer-events="none"/>'
+                                  for _i, _v in enumerate(_cum)))
         _base_url = f"/stats?ledger={quote(ledger)}&{_period_qs}"
         _trend_switch = "" if (is_year or is_custom) else (
             '<div class="trend-switch">'
@@ -5759,7 +7035,25 @@ class Handler(BaseHTTPRequestHandler):
                 f'<a href="{_base_url}&trend={_tm}"{" class=\"on\"" if trend_mode == _tm else ""}>{_tl}</a>'
                 for _tm, _tl in (("month", "月"), ("week", "周"), ("day", "天")))
             + '</div>')
-        _trend_head = f'<div class="trend-head"><h3>{_trend_title}</h3>{_trend_switch}</div>'
+        # 累计结余折线：天模式默认显示，月/周/全年/自选默认隐藏，开关可打开；
+        # 用户显式切换后记 localStorage，切换粒度时保持选择
+        _cum_on = trend_mode == "day"
+        _cum_style = "" if _cum_on else ' style="display:none"'
+        _cum_toggle = (f'<button type="button" class="cum-chip{" on" if _cum_on else ""}" '
+                       f'id="cumToggle" data-default="{"1" if _cum_on else "0"}" '
+                       f'aria-pressed="{"true" if _cum_on else "false"}">累计结余</button>')
+        _cum_js = ('<script>(function(){var btn=document.getElementById("cumToggle");if(!btn)return;'
+                   'var cur=false;'
+                   'function apply(on){cur=on;btn.classList.toggle("on",on);'
+                   'btn.setAttribute("aria-pressed",on?"true":"false");'
+                   'document.querySelectorAll("[data-cum-vis]").forEach(function(e){'
+                   'e.style.display=on?"":"none"})}'
+                   'var saved=null;try{saved=localStorage.getItem("bk-stats-cum")}catch(e){}'
+                   'apply(saved===null?btn.dataset.default==="1":saved==="1");'
+                   'btn.addEventListener("click",function(){apply(!cur);'
+                   'try{localStorage.setItem("bk-stats-cum",cur?"1":"0")}catch(e){}})'
+                   '})();</script>')
+        _trend_head = f'<div class="trend-head"><h3>{_trend_title}</h3>{_trend_switch}{_cum_toggle}</div>'
         if trend_mode == "day":
             # 挖财式日历方块：周一到周日，日期 + 收入红/支出金额，点某天看当天明细
             _cells = "".join(f'<div class="wd">{_w}</div>' for _w in "一二三四五六日")
@@ -5788,27 +7082,82 @@ class Handler(BaseHTTPRequestHandler):
                     f'<a class="{_cls}" href="/search?ledger={quote(ledger)}'
                     f'&start={_date}&end={_date}">'
                     f'<span class="d">{_d}</span>{_amts}</a>')
+            _dcum = []
+            _drun = ZERO
+            for _d in range(1, _ndays + 1):
+                _e, _i = _by_day.get(_d, [ZERO, ZERO])
+                _drun += _i - _e
+                _dcum.append(_drun)
+            _dmin = min([ZERO] + _dcum)
+            _dmax = max([ZERO] + _dcum)
+            if _dmax == _dmin:
+                _dmax = _dmin + ONE
+            def _dy(_v):
+                return 104 - (_v - _dmin) / (_dmax - _dmin) * 88
+            _dstep = 720 / max(_ndays, 1)
+            _dpts = " ".join(f"{_i * _dstep + _dstep / 2:.1f},{_dy(_v):.1f}"
+                             for _i, _v in enumerate(_dcum))
+            _dzero = (f'<line x1="0" y1="{_dy(ZERO):.1f}" x2="720" y2="{_dy(ZERO):.1f}" '
+                      f'stroke="var(--muted)" stroke-dasharray="4 4" opacity="0.5"/>') if _dmin < 0 else ""
             trend_svg = (
                 f'<div class="chart-card">{_trend_head}'
                 f'<div class="day-cal">{_cells}</div>'
                 f'<div class="day-total"><span>合计</span>'
                 f'<span class="inc">收入 ¥{money(_tot_i)}</span>'
                 f'<span>支出 ¥{money(_tot_e)}</span>'
-                f'<span>结余 ¥{money(_tot_i - _tot_e)}</span></div></div>')
+                f'<span>结余 ¥{money(_tot_i - _tot_e)}</span></div>'
+                f'<div data-cum-vis{_cum_style}><div class="legend" style="margin-top:10px"><span>'
+                f'<i class="line-i" style="background:#3b82f6"></i>累计结余 ¥{money(_dcum[-1])}</span></div>'
+                f'<svg viewBox="0 0 720 120" style="width:100%;height:auto" role="img">'
+                f'{_dzero}<polyline points="{_dpts}" fill="none" stroke="#3b82f6" '
+                f'stroke-width="2.5" stroke-linejoin="round">'
+                f'<title>累计结余末点 ¥{money(_dcum[-1])}</title></polyline>'
+                f'<line x1="0" y1="110" x2="720" y2="110" stroke="var(--line)"/></svg></div>'
+                f'{_cum_js}</div>')
         else:
             trend_svg = (f'<div class="chart-card">{_trend_head}'
                          f'<div class="legend"><span><i style="background:var(--primary)"></i>支出</span>'
-                         f'<span><i style="background:#22c55e"></i>收入</span></div>'
+                         f'<span><i style="background:#22c55e"></i>收入</span>'
+                         f'<span data-cum-vis{_cum_style}><i class="line-i" style="background:#3b82f6"></i>累计结余 ¥{money(_cum[-1])}</span></div>'
                          f'<svg viewBox="0 0 {_W} {_H}" style="width:100%;height:auto" role="img">{_bars}'
-                         f'<line x1="0" y1="{_base}" x2="{_W}" y2="{_base}" stroke="var(--line)"/></svg></div>'
+                         f'<g data-cum-vis{_cum_style}>{_cum_svg}</g>'
+                         f'<line x1="0" y1="{_base}" x2="{_W}" y2="{_base}" stroke="var(--line)"/></svg>'
+                         f'<div class="trend-hint">点柱子看该段明细</div>{_cum_js}</div>'
                          if _m12 else f'<div class="chart-card">{_trend_head}<div class="empty">还没有数据</div></div>')
+        # 分类占比/排行按支出原额（同日均/使用人/商家）：退款行不计入也不抵减，
+        # 摘要大字仍是含退款冲减的净额，退款金额在卡片上注明。
         _cat1 = {}
         for r in lrecs:
-            if in_period(r) and r["type"] == "支出":
+            if in_period(r) and r["type"] == "支出" and not is_refund(r):
                 _k = r.get("cat1") or "未分类"
-                _cat1[_k] = _cat1.get(_k, ZERO) + exp_amount(r)
+                _cat1[_k] = _cat1.get(_k, ZERO) + dec(r["amount"])
         _cat1 = {k: v for k, v in _cat1.items() if v > 0}
         _ctot = sum(_cat1.values())
+        # 异常标注（dashboard 思路，2026-12-28）：与上一等长周期比，
+        # 大类翻倍且金额够大、或上期没有本期大额新增，标在占比卡上可下钻
+        _anom = {}
+        if not is_all_years:
+            if is_custom:
+                _span_d = (_ce - _cs).days + 1
+                _ps2, _pe2 = _cs - timedelta(days=_span_d), _cs - timedelta(days=1)
+            elif is_year:
+                _ps2, _pe2 = date(year - 1, 1, 1), date(year - 1, 12, 31)
+            else:
+                _pm = _add_months_d(date(year, month, 1), -1)
+                _ps2 = _pm
+                _pe2 = date(_pm.year, _pm.month, calendar.monthrange(_pm.year, _pm.month)[1])
+            _prev_cat = {}
+            for r in lrecs:
+                if (_ps2.isoformat() <= (r.get("ts") or "")[:10] <= _pe2.isoformat()
+                        and r["type"] == "支出" and not is_refund(r)):
+                    _k2 = r.get("cat1") or "未分类"
+                    _prev_cat[_k2] = _prev_cat.get(_k2, ZERO) + dec(r["amount"])
+            for _k2, _v2 in _cat1.items():
+                _pv = _prev_cat.get(_k2, ZERO)
+                if _pv > 0 and _v2 >= 500 and _v2 >= _pv * 2:
+                    _anom[_k2] = f"比上期 {_v2 / _pv:.1f} 倍"
+                elif _pv <= 0 and _v2 >= 1000:
+                    _anom[_k2] = "上期没有"
         if _ctot > 0:
             _items = sorted(_cat1.items(), key=lambda kv: -kv[1])
             if len(_items) > 7:
@@ -5818,18 +7167,44 @@ class Handler(BaseHTTPRequestHandler):
                 _pc = _v / _ctot * 100
                 _segs.append(f"{_pal[_i % len(_pal)]} {_acc:.2f}% {_acc + _pc:.2f}%")
                 _acc += _pc
-                _leg += (f'<div><i style="background:{_pal[_i % len(_pal)]}"></i>{esc(_k)}'
+                _lk = (f"/search?ledger={quote(ledger)}&type={quote('支出')}{_drill_qs}"
+                       f"&cat={quote(encode_entity('category', _k, 'expense1', ''))}"
+                       if _k != "其他" else "")
+                _nm = (f'<a class="nm" href="{_lk}" style="text-decoration:none;color:inherit">{esc(_k)}</a>'
+                       if _lk else f'<span class="nm">{esc(_k)}</span>')
+                _badge = (f'<span class="anom-badge">{esc(_anom[_k])}</span>'
+                          if _k in _anom else "")
+                _leg += (f'<div data-tip="{esc(_k)} ¥{money(_v)} · 占 {_pc:.1f}%">'
+                         f'<i style="background:{_pal[_i % len(_pal)]}"></i>{_nm}{_badge}'
                          f'<span class="v">¥{money(_v)}</span><span class="pc">{_pc:.1f}%</span></div>')
+            _top_k, _top_v = _items[0]
+            _anom_line = ""
+            if _anom:
+                _ak = sorted(_anom, key=lambda k: -_cat1[k])[:3]
+                _anom_line = ('<div class="anom-line">⚠ ' + "、".join(
+                    f'<a href="/search?ledger={quote(ledger)}&type={quote("支出")}{_drill_qs}'
+                    f'&cat={quote(encode_entity("category", k, "expense1", ""))}">{esc(k)}</a>'
+                    f' {_anom[k]}（¥{money(_cat1[k])}）' for k in _ak)
+                    + '，点类名看明细</div>')
             donut = (f'<div class="chart-card"><h3>'
                      f'<span>{period_label} 支出分类占比</span>'
-                     f'<button type="button" id="catViewToggle" class="btn btn-ghost btn-sm" style="margin-left:8px;padding:3px 10px;font-size:12px;min-height:26px">显示大类</button>'
-                     f'</h3><div class="donut-wrap">'
+                     f'<span class="muted" style="margin-left:10px;font-size:14px">'
+                     f'{esc(_top_k)}占 {_top_v / _ctot * 100:.0f}%</span>'
+                     f'<button type="button" id="catViewToggle" class="btn btn-ghost btn-sm" style="margin-left:8px;padding:3px 10px;font-size:12px;min-height:26px">显示小类</button>'
+                     f'</h3>{_anom_line}<div class="donut-wrap">'
                      f'<div class="donut" style="background:conic-gradient({",".join(_segs)})">'
                      f'<div class="donut-c">支出<b>¥{money(_ctot)}</b></div></div>'
                      f'<div class="donut-legend">{_leg}</div></div>'
-                     f'<div id="catViewBars" class="cat-view-bars"></div></div>')
+                     f'<div id="catViewBars" class="cat-view-bars"></div>'
+                     + (f'<div class="trend-hint">分类按支出原额，本期退款 ¥{money(m_refund)} 不计入</div>'
+                        if m_refund else '')
+                     + '</div>')
         else:
-            donut = f'<div class="chart-card"><h3>{period_label} 支出分类占比</h3><div class="empty">{period_word}没有支出记录</div></div>'
+            donut = (f'<div class="chart-card"><h3>{period_label} 支出分类占比</h3>'
+                     f'<div class="empty">{period_word}没有支出记录</div>'
+                     + (f'<div class="trend-hint">分类按支出原额，本期退款 ¥{money(m_refund)} 不计入</div>'
+                        if m_refund else '')
+                     + '</div>')
         _inc = {}
         for r in lrecs:
             if in_period(r) and r["type"] == "收入":
@@ -5838,38 +7213,81 @@ class Handler(BaseHTTPRequestHandler):
         _itot = sum(_inc.values())
         if _itot > 0:
             _imax = max(_inc.values())
-            _rows = "".join(
-                f'<div class="hbar"><div class="top"><span>{esc(k)}</span>'
-                f'<span class="v">¥{money(v)}</span><span class="muted">{v / _itot * 100:.1f}%</span></div>'
-                f'<div class="bar-wrap"><div class="bar inc" style="width:{v / _imax * 100:.1f}%"></div></div></div>'
-                for k, v in sorted(_inc.items(), key=lambda kv: -kv[1]))
-            inc_chart = f'<div class="chart-card"><h3>{period_label} 收入构成</h3>{_rows}</div>'
+            def _inc_row(k, v):
+                _lk = (f"/search?ledger={quote(ledger)}&type={quote('收入')}{_drill_qs}&statsexcl=1"
+                       f"&cat={quote(encode_entity('category', '' if k == '未分类' else k, 'income', ''))}")
+                return (f'<a class="rank-row" href="{_lk}"><div class="hbar"><div class="top"><span>{esc(k)}</span>'
+                        f'<span class="v">¥{money(v)}</span><span class="muted">{v / _itot * 100:.1f}%</span></div>'
+                        f'<div class="bar-wrap"><div class="bar inc" style="width:{v / _imax * 100:.1f}%"></div></div></div></a>')
+            _rows = "".join(_inc_row(k, v)
+                            for k, v in sorted(_inc.items(), key=lambda kv: -kv[1]))
+            _itop_k, _itop_v = max(_inc.items(), key=lambda kv: kv[1])
+            inc_chart = (f'<div class="chart-card"><h3>{period_label} 收入构成'
+                         f'<span class="muted" style="margin-left:10px;font-size:14px">'
+                         f'总计 ¥{money(_itot)} · {esc(_itop_k)}占 {_itop_v / _itot * 100:.0f}%'
+                         f'</span></h3>{_rows}</div>')
         else:
             inc_chart = f'<div class="chart-card"><h3>{period_label} 收入构成</h3><div class="empty">{period_word}没有收入记录</div></div>'
+        # ---- 使用人 / 商家 / 最大单笔 页签卡（本期支出，口径同统计）----
+        _members = {}
+        _merchants = {}
+        _acct_rank = {}
+        _big = []
+        for r in lrecs:
+            if in_period(r) and r["type"] == "支出" and not is_refund(r):
+                # 排行按支出原额（退款不进排行，摘要卡仍按净额并注明含退款）
+                _mb = r.get("member") or "未填写"
+                _members[_mb] = _members.get(_mb, ZERO) + dec(r["amount"])
+                if r.get("merchant"):
+                    _merchants[r["merchant"]] = _merchants.get(r["merchant"], ZERO) + dec(r["amount"])
+                _ak = r.get("account") or "未填写"
+                _acct_rank[_ak] = _acct_rank.get(_ak, ZERO) + dec(r["amount"])
+                _big.append(r)
+        _big = sorted(_big, key=lambda r: -dec(r["amount"]))[:5]
+        def _rank_rows(_items, _tot, _kind):
+            if not _items:
+                return f'<div class="empty">{period_word}没有支出记录</div>'
+            _mx = max(v for _, v in _items) or ONE
+            def _row(k, v):
+                _inner = (f'<div class="hbar"><div class="top"><span>{esc(k)}</span>'
+                          f'<span class="v">¥{money(v)}</span><span class="muted">{(v / _tot * 100) if _tot else 0:.1f}%</span></div>'
+                          f'<div class="bar-wrap"><div class="bar exp" style="width:{max(min(v / _mx * 100, 100), 0) if _mx else 0:.1f}%"></div></div></div>')
+                if _kind == "account" and k == "未填写":
+                    return f'<div class="rank-row">{_inner}</div>'
+                _name = "" if (_kind == "member" and k == "未填写") else k
+                _lk = (f"/search?ledger={quote(ledger)}&type={quote('支出')}{_drill_qs}&norefund=1&statsexcl=1"
+                       f"&ent={quote(encode_entity(_kind, _name))}")
+                return f'<a class="rank-row" href="{_lk}">{_inner}</a>'
+            return "".join(_row(k, v) for k, v in _items)
+        _mem_items = sorted(_members.items(), key=lambda kv: -kv[1])
+        _mer_items = sorted(_merchants.items(), key=lambda kv: -kv[1])[:10]
+        _acct_items = sorted(_acct_rank.items(), key=lambda kv: -kv[1])[:10]
+        _big_rows = "".join(
+            f'<a class="rank-row" href="/record?id={quote(r["uuid"])}"><div class="hbar"><div class="top">'
+            f'<span>{esc((r.get("ts") or "")[:10])} {esc(r.get("cat1") or "")}'
+            f'{" / " + esc(r["cat2"]) if r.get("cat2") else ""}'
+            f'{" · " + esc(r["merchant"]) if r.get("merchant") else ""}'
+            f'{" · " + esc(r["member"]) if r.get("member") else ""}</span>'
+            f'<span class="v">¥{money(dec(r["amount"]))}</span></div></div></a>'
+            for r in _big) or f'<div class="empty">{period_word}没有支出记录</div>'
+        rank_card = (
+            '<div class="chart-card"><div class="rank-tabs" role="tablist">'
+            '<button type="button" class="on" data-rank-tab="member">使用人</button>'
+            '<button type="button" data-rank-tab="merchant">商家</button>'
+            '<button type="button" data-rank-tab="account">账户</button>'
+            '<button type="button" data-rank-tab="big">最大单笔</button></div>'
+            f'<div data-rank-panel="member" style="margin-top:8px">{_rank_rows(_mem_items, sum(_members.values()), 'member')}</div>'
+            f'<div data-rank-panel="merchant" style="margin-top:8px" hidden>{_rank_rows(_mer_items, sum(_merchants.values()), 'merchant')}</div>'
+            f'<div data-rank-panel="account" style="margin-top:8px" hidden>{_rank_rows(_acct_items, sum(_acct_rank.values()), 'account')}</div>'
+            f'<div data-rank-panel="big" style="margin-top:8px" hidden>{_big_rows}</div>'
+            '<div class="trend-hint">排行按支出原额，退款不计入排行</div>'
+            '<script>(function(){var bs=document.querySelectorAll("[data-rank-tab]");'
+            'bs.forEach(function(b){b.addEventListener("click",function(){'
+            'bs.forEach(function(x){x.classList.toggle("on",x===b);});'
+            'document.querySelectorAll("[data-rank-panel]").forEach(function(pn){'
+            'pn.hidden=pn.dataset.rankPanel!==b.dataset.rankTab;});});});})();</script></div>')
         # 账户余额分布（口径同账户页；用全量 recs，不按账本筛选，否则余额会偏小）
-        _bal = {}
-        for r in recs:
-            _amt = dec(r["amount"])
-            _a, _a2, _t = r.get("account") or "", r.get("account2") or "", effective_type(r)
-            if _t == "支出" and _a:
-                _bal[_a] = _bal.get(_a, ZERO) + (_amt if is_refund(r) else -_amt)
-            elif _t == "收入" and _a:
-                _bal[_a] = _bal.get(_a, ZERO) + _amt
-            elif _t in ("转账", "借出", "收款", "还款"):
-                if _a:
-                    _bal[_a] = _bal.get(_a, ZERO) - _amt
-                if _a2:
-                    _bal[_a2] = _bal.get(_a2, ZERO) + _amt
-            elif _t == "借入":
-                if r.get("source") == "backfill-db" and _a == "专用现金3":
-                    _bal[_a] = _bal.get(_a, ZERO) + _amt
-                    if _a2:
-                        _bal[_a2] = _bal.get(_a2, ZERO) - _amt
-                else:
-                    if _a2:
-                        _bal[_a2] = _bal.get(_a2, ZERO) + _amt
-                    if _a:
-                        _bal[_a] = _bal.get(_a, ZERO) - _amt
+        _bal = account_balances(recs)
         _ignore = set(CONFIG.get("ignore_balance", []))
         # 只显示有金额的账户：阈值与 money() 一致（<0.005 显示 0.00，视为无余额），滤掉浮点误差账户
         _pos = sorted(((a, v) for a, v in _bal.items() if v > EPS and a not in _ignore),
@@ -5883,13 +7301,16 @@ class Handler(BaseHTTPRequestHandler):
                 f'<div class="bar-wrap"><div class="bar" style="width:{v / _bmax * 100:.1f}%;'
                 f'background:{acct_color(a)}"></div></div></div>' for a, v in _show)
             _title = "账户余额分布" + ("（正余额前 8）" if len(_pos) > 8 else "")
-            bal_chart = f'<div class="chart-card"><h3>{_title}</h3>{_rows}</div>'
+            bal_chart = (f'<details class="chart-card bal-fold"><summary>{_title}'
+                         f'<span class="chev">展开 ›</span></summary>{_rows}</details>')
         else:
-            bal_chart = '<div class="chart-card"><h3>账户余额分布</h3><div class="empty">没有正余额账户</div></div>'
+            bal_chart = ('<details class="chart-card bal-fold"><summary>账户余额分布'
+                         '<span class="chev">展开 ›</span></summary>'
+                         '<div class="empty">没有正余额账户</div></details>')
         def _stats_url(_y2, _m2):
             _u = f"/stats?ledger={quote(ledger)}&y={_y2}&m={_m2}"
             # 同模式翻页保留当前图；全年<->月份切换不带 trend，回到该模式默认图
-            return _u + f"&trend={trend_mode}" if (str(_m2) == "all") == is_year else _u
+            return _u + f"&trend={trend_mode}" if (trend_mode in ("month", "week", "day") and (str(_m2) == "all") == is_year) else _u
         def _custom_url(_sel, _s, _e):
             return (f"/stats?ledger={quote(ledger)}&mode=custom&sel={_sel}"
                     f"&start={_s.isoformat()}&end={_e.isoformat()}")
@@ -5939,13 +7360,13 @@ class Handler(BaseHTTPRequestHandler):
                            f'<a href="{_stats_url(year, _i)}"'
                            f'{" class=\"on\"" if (not is_year and not is_custom and _i == month) else ""}>{_i}月</a>'
                            for _i in range(1, 13)))
-        # 月份模式：月份前「全年」、后「当前」（非当前月才显示）；全年模式不显示全年
+        # 月份模式：月份前「全年」、后「本月」（非当前月才显示，跳回当前年月）；全年模式不显示全年
         _mid_extra_l = _mid_extra_r = ""
         if not is_year and not is_custom:
             _mid_extra_l = f'<a class="period-extra" href="{_stats_url(year, "all")}">全年</a>'
             if not (year == _now.year and month == _now.month):
                 _mid_extra_r = (f'<a class="period-extra" '
-                                f'href="{_stats_url(_now.year, _now.month)}">当前</a>')
+                                f'href="{_stats_url(_now.year, _now.month)}">本月</a>')
         # 自选弹窗：周期与范围互斥、总共只能选一个，点选即应用并关闭（跳新页弹窗默认关）；
         # 「自定义」先在弹窗里露起止日期，点查看才应用关闭。点选回到当前周期/截至今天的范围。
         _cyc_row = "".join(
@@ -5974,12 +7395,13 @@ class Handler(BaseHTTPRequestHandler):
             '<button type="submit" class="btn btn-primary btn-sm">查看</button></form>'
             '</div>'
             '<script>(function(){'
-            'var btn=document.getElementById("customPickBtn"),panel=document.getElementById("customPanel"),'
+            'var panel=document.getElementById("customPanel"),'
             'back=document.getElementById("cpBackdrop"),dates=document.getElementById("cpDates");'
-            'if(!btn||!panel)return;'
+            'if(!panel)return;'
             'function close(){panel.hidden=true;if(back)back.hidden=true;}'
+            'document.querySelectorAll("#customPickBtn").forEach(function(btn){'
             'btn.addEventListener("click",function(e){e.stopPropagation();'
-            'var open=panel.hidden;panel.hidden=!open;if(back)back.hidden=!open;});'
+            'var open=panel.hidden;panel.hidden=!open;if(back)back.hidden=!open;});});'
             'if(back)back.addEventListener("click",close);'
             'document.addEventListener("keydown",function(e){if(e.key==="Escape")close();});'
             'panel.querySelectorAll(".cp-row a").forEach(function(a){'
@@ -5995,26 +7417,23 @@ class Handler(BaseHTTPRequestHandler):
             '})();</script>')
         if is_custom:
             month_nav = (_year_row + _custom_panel
-                         + f'<div class="period-nav"><a href="{_next_url}">{_next_lbl}</a>'
+                         + f'<div class="period-nav"><a href="{_prev_url}">{_prev_lbl}</a>'
                          + f'<div class="period-mid"><span class="period-label">{period_label}</span></div>'
-                         + f'<a href="{_prev_url}">{_prev_lbl}</a></div>')
+                         + f'<a href="{_next_url}">{_next_lbl}</a></div>')
         elif is_all_years:
             month_nav = _year_row + _custom_panel
         else:
             month_nav = (
             _year_row + _custom_panel
-            + f'<div class="period-nav"><a href="{_next_url}">{_next_lbl}</a>'
+            + f'<div class="period-nav"><a href="{_prev_url}">{_prev_lbl}</a>'
             + '<div class="period-mid">' + _mid_extra_l
             + f'<details class="month-pick"><summary>{_pick_lbl} ▾</summary>'
             + f'<div class="month-sheet"><div class="ms-title">{year}年 · 选择月份</div>'
             + f'<div class="month-grid">{_month_grid}</div></div></details>'
                 + _mid_extra_r + '</div>'
-                + f'<a href="{_prev_url}">{_prev_lbl}</a></div>')
+                + f'<a href="{_next_url}">{_next_lbl}</a></div>')
         body = (""
-                + month_nav + month_card + trend_svg + '<div class="chart-grid">' + donut + inc_chart + '</div>' + bal_chart + pend_line +
-                f'<h2 style="display:flex;align-items:center;gap:8px">{period_label} 支出分类 <span class="pill">{len(_sorted_c1)} 大类</span>'
-                f'<button type="button" id="catViewListToggle" class="btn btn-ghost btn-sm" style="margin-left:auto;padding:3px 10px;font-size:12px;min-height:26px">显示大类</button></h2>'
-                f'<div id="catViewList">{cat_rows_html or f'<p class="muted">{period_word}没有支出记录</p>'}</div>'
+                + month_nav + month_card + net_card + trend_svg + '<div class="chart-grid">' + donut + inc_chart + '</div>' + rank_card + bal_chart + pend_line
                 + (
                     f'<details class="cat-group"><summary class="cat-group-summary">'
                     f'<span><span class="cat-dot" style="background:#eab308"></span>{period_label} 标签支出 '
@@ -6023,16 +7442,7 @@ class Handler(BaseHTTPRequestHandler):
                     f'{(sum(tags.values()) / cat_total * 100) if cat_total else 0:.1f}%</span></span></summary>'
                     + (f'<table><tr><th>标签</th><th class="num">金额</th></tr>{trows or ""}</table>'
                        if tags else f'<p class="muted" style="padding:10px 14px">{period_word}支出没有带标签的记录</p>')
-                    + '</details>' if tags else '')
-                + (
-                    f'<details class="cat-group"><summary class="cat-group-summary">'
-                    f'<span><span class="cat-dot" style="background:#a855f7"></span>{period_label} 商家支出 '
-                    f'<span class="muted">（前 10）</span></span>'
-                    f'<span class="cat-group-amt">¥{money(sum(merchs.values())) or ZERO}<span class="muted cat-group-pc">'
-                    f'{(sum(merchs.values()) / cat_total * 100) if cat_total else 0:.1f}%</span></span></summary>'
-                    + (f'<table><tr><th>商家</th><th class="num">金额</th></tr>{mchrows or ""}</table>'
-                       if merchs else f'<p class="muted" style="padding:10px 14px">{period_word}支出没有商家信息</p>')
-                    + '</details>' if merchs else ''))
+                    + '</details>' if tags else ''))
         # 统计页：支出分类 donut 切换大类/小类
         cat_toggle_js = ""
         if _ctot > 0:
@@ -6040,15 +7450,24 @@ class Handler(BaseHTTPRequestHandler):
             _cat1_items = sorted(_cat1.items(), key=lambda kv: -kv[1])
             _cat1_items7 = _cat1_items[:7] if len(_cat1_items) > 7 else _cat1_items
             _cat1_other = sum(v for _, v in _cat1_items[7:]) if len(_cat1_items) > 7 else ZERO
-            _cat1_js = [(k, fnum(v)) for k, v in _cat1_items7] + \
-                ([("其他", fnum(_cat1_other))] if _cat1_other > 0 else [])
+            # 上一周期大类金额（排行环比用，口径同本期：支出原额，退款不计）
+            _prev_cat1 = {}
+            if _prev_s:
+                for r in lrecs:
+                    if _prev_s.isoformat() <= (r.get("ts") or "")[:10] <= _prev_e.isoformat() \
+                            and r["type"] == "支出" and not is_refund(r):
+                        _k = r.get("cat1") or "未分类"
+                        _prev_cat1[_k] = _prev_cat1.get(_k, ZERO) + dec(r["amount"])
+            _cat1_js = [(k, fnum(v), fnum(_prev_cat1.get(k, ZERO)), k, "") for k, v in _cat1_items]
+            _cat1_donut_js = [(k, fnum(v), None, k, "") for k, v in _cat1_items7] + \
+                ([("其他", fnum(_cat1_other), None, "", "")] if _cat1_other > 0 else [])
             # 完整小类数据（按 cat1 分组）
             _cat2_by_cat1 = {}
             for r in lrecs:
-                if in_period(r) and r["type"] == "支出":
+                if in_period(r) and r["type"] == "支出" and not is_refund(r):
                     _c1 = r.get("cat1") or "未分类"
                     _c2 = r.get("cat2") or "未分类"
-                    _amt = exp_amount(r)
+                    _amt = dec(r["amount"])
                     _cat2_by_cat1.setdefault(_c1, {})
                     _cat2_by_cat1[_c1][_c2] = _cat2_by_cat1[_c1].get(_c2, ZERO) + _amt
             _cat2_by_cat1 = {k: {k2: fnum(v2) for k2, v2 in v.items()}
@@ -6060,24 +7479,73 @@ class Handler(BaseHTTPRequestHandler):
   function esc(s){{return String(s).replace(/[&<>"']/g,function(c){{return {{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c];}});}}
   // 1) 环形图 + 横向百分条切换（catViewToggle + catViewBars）
   var CAT1 = {json.dumps(_cat1_js, ensure_ascii=False)};
+  var CAT1_DONUT = {json.dumps(_cat1_donut_js, ensure_ascii=False)};
   var CAT2_BY_C1 = {json.dumps(_cat2_by_cat1, ensure_ascii=False)};
   var CTOT = {fnum(_ctot)};
-  var PAL = {json.dumps(_pal[:len(_cat1_js)], ensure_ascii=False)};
+  var PAL = {json.dumps(_pal, ensure_ascii=False)};
   var donutToggle = document.getElementById('catViewToggle');
   var barsBox = document.getElementById('catViewBars');
   var isBigDonut = true;
-  function renderBars(data, title){{
+  function catLink(d){{
+    if(!d[3]) return '';
+    var ent=JSON.stringify(['category', d[4]?'expense2':'expense1', d[4]?d[3]:'', d[4]||d[3]]);
+    return '/search?ledger='+encodeURIComponent('{ledger}')+'&type='+encodeURIComponent('支出')+'{_drill_qs}&cat='+encodeURIComponent(ent);
+  }}
+  function cmpTxt(cur, prev){{
+    if(prev===undefined||prev===null) return '';
+    if(!prev) return '<span class="muted">环比 —</span>';
+    var pc=(cur-prev)/prev*100;
+    if(Math.abs(pc)<0.05) return '<span class="muted">环比 —</span>';
+    return '<span class="muted">环比 '+(pc>0?'↑':'↓')+Math.abs(pc).toFixed(1)+'%</span>';
+  }}
+  function renderBars(data, title, bigMode){{
     if(!data.length){{ barsBox.innerHTML='<p class="muted">无数据</p>'; return; }}
     var maxV = data[0][1];
     barsBox.innerHTML = '<h4 style="margin:12px 0 6px">'+title+'</h4>'
       + data.map(function(d,i){{
         var pc = (d[1]/CTOT*100).toFixed(1);
-        return '<div class="hbar"><div class="top"><span style="display:inline-flex;align-items:center;gap:6px">'
-          + '<i style="width:8px;height:8px;border-radius:50%;background:'+PAL[i%PAL.length]+'"></i>'
-          + '<a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&{_period_qs}&cat1='+encodeURIComponent(d[0])+'#catViewList" style="text-decoration:none;color:inherit">'+esc(d[0])+'</a>'
-          + '</span><span class="v">¥'+money(d[1])+'</span><span class="muted">'+pc+'%</span></div>'
-          + '<div class="bar-wrap"><div class="bar exp" style="width:'+(d[1]/maxV*100).toFixed(1)+'%;background:'+PAL[i%PAL.length]+'"></div></div></div>';
+        var link = catLink(d);
+        var col = PAL[i%PAL.length];
+        if(!bigMode){{
+          return (link?'<a class="rank-row" href="'+link+'">':'<div class="rank-row">')+'<div class="hbar"><div class="top"><span style="display:inline-flex;align-items:center;gap:6px;min-width:0">'
+            + '<i style="width:8px;height:8px;border-radius:50%;flex:none;background:'+col+'"></i>'+esc(d[0])
+            + '</span><span class="v">¥'+money(d[1])+'</span><span class="muted">'+pc+'%</span>'+cmpTxt(d[1],d[2])+'</div>'
+            + '<div class="bar-wrap"><div class="bar exp" style="width:'+(d[1]/maxV*100).toFixed(1)+'%;background:'+col+'"></div></div></div>'+(link?'</a>':'</div>');
+        }}
+        var subs = CAT2_BY_C1[d[0]] || {{}};
+        var subItems = Object.keys(subs).map(function(k){{return [k, subs[k]];}})
+          .filter(function(x){{return x[1]!==0;}})
+          .sort(function(a,b){{return b[1]-a[1];}});
+        var subHtml = subItems.map(function(x){{
+          var spc = d[1] ? x[1]/d[1]*100 : 0;
+          var w = Math.max(0, Math.min(100, spc));
+          var slink = catLink([x[0], x[1], null, d[0], x[0]]);
+          return '<a class="rank-row cat-sub" href="'+slink+'"><div class="hbar"><div class="top">'
+            + '<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(x[0])+'</span>'
+            + '<span class="v">¥'+money(x[1])+'</span><span class="muted">'+spc.toFixed(1)+'%</span></div>'
+            + '<div class="bar-wrap"><div class="bar exp" style="width:'+w.toFixed(1)+'%;background:'+col+';opacity:.5"></div></div></div></a>';
+        }}).join("");
+        return '<div class="cat-rank-item"><div class="hbar cat-rank-head"><div class="top">'
+          + '<button type="button" class="cat-toggle" aria-expanded="false"><span class="chev">▸</span>'
+          + '<i style="width:8px;height:8px;border-radius:50%;flex:none;background:'+col+'"></i>'+esc(d[0])+'</button>'
+          + '<span class="v">¥'+money(d[1])+'</span><span class="muted">'+pc+'%</span>'+cmpTxt(d[1],d[2])
+          + (link?'<a class="cat-detail" href="'+link+'">明细 ›</a>':'')
+          + '</div><div class="bar-wrap"><div class="bar exp" style="width:'+(d[1]/maxV*100).toFixed(1)+'%;background:'+col+'"></div></div></div>'
+          + '<div class="cat-subs" hidden>'+(subHtml||'<p class="muted" style="margin:6px 0">没有小类</p>')+'</div></div>';
       }}).join("");
+    if(bigMode){{
+      barsBox.querySelectorAll('.cat-rank-head').forEach(function(head){{
+        head.addEventListener('click',function(e){{
+          if(e.target.closest('a')) return;
+          var item=head.parentElement, panel=item.querySelector('.cat-subs');
+          var open=panel.hidden;
+          panel.hidden=!open;
+          item.classList.toggle('open',open);
+          var btn=head.querySelector('.cat-toggle');
+          if(btn) btn.setAttribute('aria-expanded',open?'true':'false');
+        }});
+      }});
+    }}
   }}
   function renderDonut(data){{
     var acc=0, segs="", leg="";
@@ -6085,7 +7553,8 @@ class Handler(BaseHTTPRequestHandler):
       var pc=d[1]/CTOT*100;
       segs+=PAL[i%PAL.length]+" "+acc.toFixed(2)+"% "+(acc+pc).toFixed(2)+"%";
       acc+=pc;
-      leg+='<div><i style="background:'+PAL[i%PAL.length]+'"></i><a href="/stats?ledger='+encodeURIComponent('{ledger}')+'&{_period_qs}&cat1='+encodeURIComponent(d[0])+'#catViewList" style="text-decoration:none;color:inherit">'+esc(d[0])+'</a>'
+      var _lk=catLink(d);
+      leg+='<div><i style="background:'+PAL[i%PAL.length]+'"></i>'+(_lk?'<a href="'+_lk+'" style="text-decoration:none;color:inherit">'+esc(d[0])+'</a>':'<span>'+esc(d[0])+'</span>')
         +'<span class="v">¥'+money(d[1])+'</span><span class="pc">'+pc.toFixed(1)+'%</span></div>';
     }});
     var donutEl=document.querySelector('.donut');
@@ -6096,61 +7565,27 @@ class Handler(BaseHTTPRequestHandler):
   if(donutToggle){{
     donutToggle.addEventListener('click',function(){{
       isBigDonut=!isBigDonut;
-      donutToggle.textContent=isBigDonut?'显示大类':'显示小类';
+      donutToggle.textContent=isBigDonut?'显示小类':'显示大类';
       if(isBigDonut){{
-        renderDonut(CAT1);
-        renderBars(CAT1, '大类金额');
+        renderDonut(CAT1_DONUT);
+        renderBars(CAT1, '支出分类排行', true);
       }}else{{
         var flat=[];
         for(var c1 in CAT2_BY_C1){{
-          for(var c2 in CAT2_BY_C1[c1]) flat.push([c1+' / '+c2, CAT2_BY_C1[c1][c2]]);
+          for(var c2 in CAT2_BY_C1[c1]) flat.push([c1+' / '+c2, CAT2_BY_C1[c1][c2], null, c1, c2]);
         }}
         flat.sort(function(a,b){{return b[1]-a[1];}});
         var donutData=flat.slice(0,7);
         var other=flat.slice(7).reduce(function(s,d){{return s+d[1];}},0);
-        if(other>0) donutData.push(['其他',other]);
+        if(other>0) donutData.push(['其他',other,null,'','']);
         renderDonut(donutData);
-        renderBars(flat.slice(0,20), '小类金额（前 20）');
+        renderBars(flat.slice(0,20), '小类金额（前 20）', false);
       }}
     }});
   }}
   // 初始渲染
-  if(isBigDonut){{ renderBars(CAT1, '大类金额'); }}
+  if(isBigDonut){{ renderBars(CAT1, '支出分类排行', true); }}
 
-  // 2) 分类列表切换（catViewListToggle 按钮，catViewList 容器）
-  var LIST = document.getElementById('catViewList');
-  var TOGGLE = document.getElementById('catViewListToggle');
-  var bigHTML = LIST ? LIST.innerHTML : '';
-  var isBigList = true;
-  var flat = [];
-  for(var c1 in CAT2_BY_C1){{
-    for(var c2 in CAT2_BY_C1[c1]){{
-      if(c2) flat.push([c1, c2, CAT2_BY_C1[c1][c2]]);
-    }}
-  }}
-  flat.sort(function(a,b){{return b[2]-a[2];}});
-  var smax = flat.length ? flat[0][2] : 0;
-  function smallHTML(){{
-    if(!flat.length) return '<p class="muted">{period_word}没有支出记录</p>';
-    var head = '<h4 style="margin:6px 0 8px;font-size:14px">小类金额（前 20）</h4>';
-    var rows = flat.slice(0,20).map(function(d){{
-      var pc = CTOT ? (d[2]/CTOT*100).toFixed(1) : '0.0';
-      var w = smax ? (d[2]/smax*100).toFixed(1) : 0;
-      var link = '/stats?ledger='+encodeURIComponent('{ledger}')+'&{_period_qs}&cat1='+encodeURIComponent(d[0])+'&cat2='+encodeURIComponent(d[1])+'#catViewList';
-      return '<div class="hbar"><div class="top"><span>'+esc(d[1])+' <span class="muted">· '+esc(d[0])+'</span></span>'
-        + '<span class="v"><a href="'+link+'" style="text-decoration:none;color:inherit">¥'+money(d[2])+'</a></span>'
-        + '<span class="muted">'+pc+'%</span></div>'
-        + '<div class="bar-wrap"><a href="'+link+'" style="display:block"><div class="bar exp" style="width:'+w+'%"></div></a></div></div>';
-    }}).join('');
-    return head + rows;
-  }}
-  if(TOGGLE){{
-    TOGGLE.addEventListener('click',function(){{
-      // 如果点击时环形图在大类模式，同步切换；否则各自独立
-      isBigList = !isBigList;
-      if(LIST) LIST.innerHTML = isBigList ? bigHTML : smallHTML();
-    }});
-  }}
 }})();
 </script>
 """
@@ -6161,88 +7596,35 @@ class Handler(BaseHTTPRequestHandler):
                         ledger_html=ledger_topbar("/stats", recs, ledger,
                                                   keep=({"mode": "custom", "sel": custom_sel,
                                                          "start": _cs.isoformat(), "end": _ce.isoformat(),
-                                                         "cat1": _cat1_filter, "cat2": _cat2_filter} if is_custom else
-                                                        {"y": y_param, "m": month_param, "cat1": _cat1_filter, "cat2": _cat2_filter}),
+                                                         } if is_custom else
+                                                        {"y": y_param, "m": month_param}),
                                                   allow_all=True)))
 
     def _search(self, recs, get):
-        q = get("q", "")
-        ledger = get("ledger", "") or ALL_LEDGERS
-        rb = get("rb", "")
-        refund_only = get("refund", "") == "1"
-        attach_only = get("attach", "") == "1"
-        _cat_raw = get("cat", "")
-        _cat_ent = parse_entity(_cat_raw) if _cat_raw else None
-        if _cat_ent and _cat_ent.get("kind") != "category":
-            _cat_ent = None
-            _cat_raw = ""
-        _ent_raw = get("ent", "")
-        _ent = parse_entity(_ent_raw) if _ent_raw else None
-        if _ent and (_ent.get("kind") not in ENTITY_KINDS or not _ent.get("name")):
-            _ent = None
-            _ent_raw = ""
-        _t = get("type", "")
-        start = get("start", "")
-        end = get("end", "")
+        rows, _sp = search_filter(recs, get)
+        q, ledger, rb = _sp["q"], _sp["ledger"], _sp["rb"]
+        refund_only, no_refund = _sp["refund_only"], _sp["no_refund"]
+        stats_excl, attach_only = _sp["stats_excl"], _sp["attach_only"]
+        _cat_raw, _cat_ent = _sp["cat_raw"], _sp["cat_ent"]
+        _ent_raw, _ent = _sp["ent_raw"], _sp["ent"]
+        _t, start, end = _sp["type"], _sp["start"], _sp["end"]
         try:
             _page = max(1, int(get("page", "1")))
         except ValueError:
             _page = 1
         _pagesz = 200
-        rows = recs
-        if ledger != ALL_LEDGERS:
-            rows = [r for r in rows if r["ledger"] == ledger]
-        if _t:
-            if _t == "借贷":
-                rows = [r for r in rows if effective_type(r) in LOAN_TYPES]
-            else:
-                rows = [r for r in rows if effective_type(r) == _t]
-        if start:
-            rows = [r for r in rows if r.get("ts", "")[:10] >= start]
-        if end:
-            rows = [r for r in rows if r.get("ts", "")[:10] <= end]
-        if _cat_ent:
-            rows = [r for r in rows if _rec_matches(r, _cat_ent)]
-        if _ent:
-            rows = [r for r in rows if _rec_matches(r, _ent)]
-        if refund_only:
-            rows = [r for r in rows if is_refund(r)]
-        if attach_only:
-            rows = [r for r in rows if r.get("attachments")]
-        if rb == "1":
-            rows = [r for r in rows if reimburse_status(r) == 1]
-        elif rb == "2":
-            rows = [r for r in rows if reimburse_status(r) == 2]
-        elif rb == "any":
-            rows = [r for r in rows if r.get("reimburse")]
-        if q:
-            try:
-                qamt = dec(q)
-            except ValueError:
-                qamt = None
-            ql = q.lower()
-            rows = [r for r in rows
-                    if ql in (effective_type(r) +
-                              (" 借贷" if effective_type(r) in LOAN_TYPES else "") +
-                              (" 退款" if is_refund(r) else "") +
-                              (" 附件" if r.get("attachments") else "") +
-                              (r.get("note") or "") + (r.get("merchant") or "") +
-                              " ".join(r.get("tags") or []) +
-                              (r.get("cat1") or "") + (r.get("cat2") or "") +
-                              (r.get("member") or "") + (r.get("account") or "") +
-                              (r.get("account2") or "")).lower()
-                    or (qamt is not None and abs(dec(r["amount"]) - qamt) < EPS)]
-        rows = sorted(rows, key=lambda r: (r["ts"], r.get("updated_at") or r["ts"]), reverse=True)
+        _summary_rows = rows
+        rows = merged_display_rows(rows)  # 0 本金+利息合并一笔显示/计数
         _total = len(rows)
         # 汇总按当前筛选的全部结果算（不是本页）：支出净额含退款冲减，
         # 转账与借贷另列、不计入收入/支出/结余，避免重复计。
-        _inc = sum(dec(r["amount"]) for r in rows if r["type"] == "收入")
-        _exp = sum(exp_amount(r) for r in rows if r["type"] == "支出")
-        _refund = sum(dec(r["amount"]) for r in rows if is_refund(r))
-        _transfer = sum(dec(r["amount"]) for r in rows if effective_type(r) == "转账")
-        _loan_in = sum(dec(r["amount"]) for r in rows
+        _inc = sum(dec(r["amount"]) for r in _summary_rows if r["type"] == "收入")
+        _exp = sum(exp_amount(r) for r in _summary_rows if r["type"] == "支出")
+        _refund = sum(dec(r["amount"]) for r in _summary_rows if is_refund(r))
+        _transfer = sum(dec(r["amount"]) for r in _summary_rows if effective_type(r) == "转账")
+        _loan_in = sum(dec(r["amount"]) for r in _summary_rows
                        if effective_type(r) in ("借入", "收款"))
-        _loan_out = sum(dec(r["amount"]) for r in rows
+        _loan_out = sum(dec(r["amount"]) for r in _summary_rows
                         if effective_type(r) in ("借出", "还款"))
         _summary = (
             '<div class="search-summary"><div class="search-summary-grid">'
@@ -6275,6 +7657,8 @@ class Handler(BaseHTTPRequestHandler):
             if ledger != ALL_LEDGERS: qs.append(f'ledger={quote(ledger)}')
             if rb: qs.append(f'rb={rb}')
             if refund_only: qs.append('refund=1')
+            if no_refund: qs.append('norefund=1')
+            if stats_excl: qs.append('statsexcl=1')
             if attach_only: qs.append('attach=1')
             if _cat_raw: qs.append(f'cat={quote(_cat_raw)}')
             if _ent_raw: qs.append(f'ent={quote(_ent_raw)}')
@@ -6298,6 +7682,8 @@ class Handler(BaseHTTPRequestHandler):
                 + (f'<input type="hidden" name="cat" value="{esc(_cat_raw)}">' if _cat_raw else '')
                 + (f'<input type="hidden" name="ent" value="{esc(_ent_raw)}">' if _ent_raw else '')
                 + ('<input type="hidden" name="refund" value="1">' if refund_only else '')
+                + ('<input type="hidden" name="norefund" value="1">' if no_refund else '')
+                + ('<input type="hidden" name="statsexcl" value="1">' if stats_excl else '')
                 + f'<div><label>附件</label><select name="attach"><option value="">全部</option>'
                   f'<option value="1"{" selected" if attach_only else ""}>有附件</option></select></div>'
                 + f'<div style="display:none"><label>报销状态</label><select name="rb">{rbopts}</select></div>'
@@ -6317,12 +7703,20 @@ class Handler(BaseHTTPRequestHandler):
                    f'<a href="/settings/{ENTITY_SECTION[_ent["kind"]]}">'
                    f'返回{ENTITY_KINDS[_ent["kind"]]}管理</a>{_summary}</div>'
                    if _ent else _summary)
-                + f"{_pg}" + table(rows, show_ledger=True))
+                + f"{_pg}" + table(rows, show_ledger=True,
+                                   toolbar_left=f"共 {_total} 笔",
+                                   toolbar_extra=(
+                                       '<a class="tool-pill" title="导出当前搜索结果 Excel" '
+                                       'href="/export?page=1&scope=search&'
+                                       + _page_url(1).split("?", 1)[1].rsplit("&page=", 1)[0]
+                                       + '">导出</a>')))
         self._send(page("搜索", "", body, tab="month",
                         ledger_html=ledger_topbar("/search", recs, ledger,
                                                   keep={"q": q, "rb": rb, "type": _t, "start": start, "end": end, "cat": _cat_raw,
                                                         "ent": _ent_raw,
                                                         "refund": "1" if refund_only else "",
+                                                        "norefund": "1" if no_refund else "",
+                                                        "statsexcl": "1" if stats_excl else "",
                                                         "attach": "1" if attach_only else ""},
                                                   allow_all=True)))
 
@@ -6719,37 +8113,9 @@ function toggleCardSort(){
         show_hidden = get("show_hidden", "") == "1"
         hid = hidden_accounts()
         ignore = set(CONFIG.get("ignore_balance", []))
-        # 账户余额：支出减、收入加、转账/借出/收款/还款 account->account2；
-        # 借入 account 是债权人（backfill-db 的专用现金3 相反）；利息已拆独立支出行，不再扣 interest 字段。
-        bal = {}
-        for r in recs:
-            amt = dec(r["amount"])
-            a = r.get("account") or ""
-            a2 = r.get("account2") or ""
-            t = effective_type(r)
-            if t == "支出":
-                if a:
-                    bal[a] = bal.get(a, ZERO) + (amt if is_refund(r) else -amt)
-            elif t == "收入":
-                if a:
-                    bal[a] = bal.get(a, ZERO) + amt
-            elif t in ("转账", "借出", "收款", "还款"):
-                if a:
-                    bal[a] = bal.get(a, ZERO) - amt
-                if a2:
-                    bal[a2] = bal.get(a2, ZERO) + amt
-            elif t == "借入":
-                if r.get("source") == "backfill-db" and a == "专用现金3":
-                    bal[a] = bal.get(a, ZERO) + amt
-                    if a2:
-                        bal[a2] = bal.get(a2, ZERO) - amt
-                else:
-                    if a2:
-                        bal[a2] = bal.get(a2, ZERO) + amt
-                    if a:
-                        bal[a] = bal.get(a, ZERO) - amt
-        pend_total = sum(dec(r["amount"]) for r in recs
-                         if r["type"] == "支出" and reimburse_status(r) == 1)
+        _na = net_assets(recs)
+        bal = _na["bal"]
+        pend_total = _na["pend"]
         # 每个账户：笔数、支出、收入（全部账本、全部时间；account2 只计笔数）
         stats = {}
         for r in recs:
@@ -6851,11 +8217,8 @@ function toggleCardSort(){
                     f'<span class="tot">{tot}</span><span class="chev">⌄</span></summary>'
                     + "".join(acct_row(a) for a in members) + "</details>")
 
-        counted = [bal.get(a, ZERO) for a in names if a not in ignore]
-        # 待报销计入净资产（用户 2026-12-16 纠正恢复原口径）
-        total_assets = sum((b for b in counted if b > 0), ZERO) + pend_total
-        total_liab = -sum((b for b in counted if b < 0), ZERO)
-        net = total_assets - total_liab
+        # 待报销计入净资产（用户 2026-12-16 纠正恢复原口径），口径见 net_assets()
+        total_assets, total_liab, net = _na["assets"], _na["liab"], _na["net"]
         hero = (f'<div class="hero"><div class="k">净资产</div>'
                 f'<div class="big">{money(net)}</div>'
                 f'<div class="sub">总资产 {money(total_assets)} · 总负债 {money(total_liab)}</div></div>')
@@ -6869,10 +8232,32 @@ function toggleCardSort(){
         self._send(page("账户", "", body, tab="accounts"))
 
     def _account_detail(self, recs, get):
-        """账户详情：顶部欠款/余额卡 + 按账单月流入流出，可展开看记录。"""
+        """账户详情：顶部欠款/余额卡 + 按账单月流入流出，可展开看记录。
+
+        往来（应收应付）流水一套逻辑：0 转账 + 利息成对，只还利息记
+        还款 0、利息 350，流水合并显示还款 −350；本金有金额时配对利息
+        合并显示在本金卡上（备注「利息 X」，不重复出一行）。
+        余额、月流入/流出只算本金，利息不改往来余额，月头另标利息收/付。
+        """
         name = get("name", "")
         mine = [r for r in recs if r.get("account") == name or r.get("account2") == name]
-        mine.sort(key=lambda r: r["ts"])
+        mine.sort(key=lambda r: (r["ts"], r.get("updated_at") or ""))
+        _by_uuid = {r["uuid"]: r for r in recs}
+        _mine_ids = {r["uuid"] for r in mine}
+        flow = list(mine)
+        _int_flow = {}   # 纯利息流水 uuid -> 主记录（显示用，不计余额）
+        _paired = {}     # 本金 uuid -> 同时间配对利息行（合并显示）
+        if acct_group(name) == "应收应付":
+            for r in recs:
+                _main = _by_uuid.get(r.get("interest_of") or "")
+                if not _main or name not in (_main.get("account"), _main.get("account2")):
+                    continue
+                if r["ts"] == _main["ts"]:
+                    _paired.setdefault(_main["uuid"], []).append(r)
+                elif r["uuid"] not in _mine_ids:
+                    _int_flow[r["uuid"]] = _main
+                    flow.append(r)
+            flow.sort(key=lambda r: (r["ts"], r.get("updated_at") or ""))
 
         def delta(r):
             amt = dec(r["amount"])
@@ -6901,17 +8286,39 @@ function toggleCardSort(){
 
         months = {}
         bal = ZERO
-        for r in mine:
-            dlt = delta(r)
+        _flow_ids = {x["uuid"] for x in flow}
+        for r in flow:
+            _is_int = r["uuid"] in _int_flow
+            # 现金侧：0 主记录与利息行都在流水里，合并显示主记录一笔，
+            # 利息行不重复出卡，但金额计入本月流出/流入
+            _paired_main = _by_uuid.get(r.get("interest_of") or "")
+            _hide_pair = bool(_paired_main and is_zero_interest_main(_paired_main)
+                              and _paired_main["uuid"] in _flow_ids)
+            dlt = ZERO if _is_int else delta(r)   # 余额只算本金
             bal += dlt
             k = period_key(r)
-            mo = months.setdefault(k, [ZERO, ZERO, bal, []])
-            if dlt > 0:
+            mo = months.setdefault(k, [ZERO, ZERO, bal, [], ZERO, ZERO])
+            if _is_int:
+                if r["type"] == "收入":
+                    mo[4] += dec(r["amount"])
+                else:
+                    mo[5] += dec(r["amount"])
+            elif dlt > 0:
                 mo[0] += dlt
             else:
                 mo[1] += -dlt
+            # 往来侧：0 主记录月头标利息收/付（余额只算本金 0）
+            if is_zero_interest_main(r):
+                _cp = r.get("account") if effective_type(r) in ("借入", "收款") \
+                    else r.get("account2")
+                if name == _cp:
+                    if effective_type(r) in ("还款", "借入"):
+                        mo[5] += abs(dec(r.get("interest") or 0))
+                    else:
+                        mo[4] += abs(dec(r.get("interest") or 0))
             mo[2] = bal
-            mo[3].append(r)
+            if not _hide_pair:
+                mo[3].append(r)
         is_card = acct_group(name) == "信用卡"
         label = "人民币欠款" if is_card else "当前余额"
         shown = -bal if is_card else bal
@@ -6929,16 +8336,38 @@ function toggleCardSort(){
         sub = f'<div class="sub">{" · ".join(_bits)}</div>' if _bits else ""
         hero = (f'<div class="hero" style="background:linear-gradient(135deg,#3cb371,#2e9e8b)">'
                 f'<div class="k">{label}</div><div class="big">{money(shown)}</div>{sub}</div>')
+        def _flow_card(r):
+            if r["uuid"] in _int_flow:
+                _m = _int_flow[r["uuid"]]
+                _dir = (f"付利息给{name}" if effective_type(_m) in ("还款", "借入")
+                        else f"{name}付利息")
+                _note = _dir + (f' · {r["note"]}' if r.get("note") else "")
+                return rec_card(dict(r, note=_note))
+            if is_zero_interest_main(r):
+                # 合并显示：还款 −350（本金 0、利息 350，详情里分开列）
+                return rec_card(dict(r, amount=abs(r.get("interest") or 0)))
+            if r["uuid"] in _paired and r.get("interest") is None:
+                # 配对利息合并显示：本金卡备注带利息额，不再单独出一行
+                _amt = sum((dec(x["amount"]) if x["type"] == "支出"
+                            else -dec(x["amount"]) for x in _paired[r["uuid"]]), ZERO)
+                return rec_card(dict(r, interest=float(_amt)))
+            return rec_card(r)
+
         cards = ""
         for k in sorted(months, reverse=True):
-            inflow, outflow, endbal, rows = months[k]
+            inflow, outflow, endbal, rows, int_in, int_out = months[k]
             endshown = -endbal if is_card else endbal
             endlabel = "欠款" if is_card else "余额"
-            rec_html = "".join(rec_card(r) for r in reversed(rows))
+            rec_html = "".join(_flow_card(r) for r in reversed(rows))
+            _int_line = ""
+            if int_in or int_out:
+                _parts = ([f"利息收 {money(int_in)}"] if int_in else []) + \
+                         ([f"利息付 {money(int_out)}"] if int_out else [])
+                _int_line = "<br>" + " · ".join(_parts)
             cards += (f'<details class="acct-group-card acct-month-flat" data-keep="m-{k}">'
                       f'<summary class="acct-group-head">'
                       f'<span>{int(k[5:7])}月 <span class="cnt">{k[:4]}</span></span>'
-                      f'<span class="cnt">流入 {money(inflow)}<br>流出 {money(outflow)}</span>'
+                      f'<span class="cnt">流入 {money(inflow)}<br>流出 {money(outflow)}{_int_line}</span>'
                       f'<span class="tot">{money(endshown)}<br><span class="cnt">{endlabel}</span></span>'
                       f'<span class="chev">⌄</span></summary>'
                       f'<div class="acct-recs">{rec_html}</div></details>')
@@ -7538,7 +8967,8 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 if not grouped[g]:
                     continue
                 _open = " open" if gi == 0 else ""
-                parts.append(f'<details class="acct-fold" data-keep="set-acct-{g}"{_open}><summary>{g}'
+                parts.append(f'<details class="acct-fold" data-keep="set-acct-{g}" '
+                             f'data-drag-group="1" data-drag-action="reorder_accounts"{_open}><summary>{g}'
                              f'<span class="cnt">{len(grouped[g])} 个</span>'
                              f'<span class="chev">⌄</span></summary>')
                 for a in grouped[g]:
@@ -7553,7 +8983,8 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                     if a in ignore:
                         _sub.append("不计净资产")
                     parts.append(
-                        f'<a class="app-row" href="{edit_href("accounts", {"kind": "account", "cat_kind": "", "parent": "", "name": a})}">'
+                        f'<a class="app-row" draggable="true" data-name="{esc(a)}" title="拖动排序" '
+                        f'href="{edit_href("accounts", {"kind": "account", "cat_kind": "", "parent": "", "name": a})}">'
                         + acct_badge(a)
                         + f'<span class="mid"><span class="nm">{esc(a)}'
                           f'{_src_badge(a in DEFAULT_ACCOUNTS)}</span>'
@@ -7595,14 +9026,21 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 _bigs = [x for x in _cat_ents if x["cat_kind"] == _kind + "1"]
                 if not _bigs:
                     continue
-                _cat_rows += f'<div class="grp-title">{_label}类别</div>'
+                _cat_rows += (f'<div class="grp-title">{_label}类别'
+                              + ('（拖动大类排序）' if _kind != "transfer" else "")
+                              + '</div>'
+                              f'<div data-drag-group="1" data-drag-action="reorder_cats" '
+                              f'data-drag-kind="{_kind}">')
                 for _big in _bigs:
                     _subs = [x for x in _cat_ents
                              if x["cat_kind"] == _kind + "2"
                              and x["parent"] == _big["name"]]
                     _fixed = _kind == "transfer"
                     _cat_rows += (
-                        f'<details class="acct-fold" data-keep="set-cat-{_kind}-{esc(_big["name"])}">'
+                        f'<details class="acct-fold" data-keep="set-cat-{_kind}-{esc(_big["name"])}"'
+                        + (f' draggable="true" data-name="{esc(_big["name"])}" title="拖动排序"'
+                           if not _fixed else "")
+                        + '>'
                         f'<summary>{esc(_big["name"])}'
                         + _src_badge(_cat_is_builtin(_kind, _big["name"]))
                         + (f'<span class="cnt">固定大类 · {len(_subs)} 个小类 · </span>'
@@ -7623,6 +9061,7 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                             + '<span class="chev">›</span>',
                             href=edit_href("cats", x))
                     _cat_rows += '</details>'
+                _cat_rows += '</div>'
             body = head + edit_panel("cats", "category") \
                 + '<div class="grp-title">新增类别</div>' \
                 + '<form method="post" action="/settings/cats"><div class="add-card">' \
@@ -7651,6 +9090,7 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                            _cat_txt(cat_dict("transfer", cats_cfg.get("transfer"))),
                            "大类固定（转账/借入/借出/还款/收款），只改小类；借贷小类默认同名") \
                 + '<div class="savebar"><button type="submit">保存类别</button></div></form>' \
+                + _orphan_section(recs, cats_cfg) \
                 + '<div class="grp-title danger-zone">恢复与清理</div>' \
                   + '<form method="post" action="/settings/cats"><div class="list-card">' \
                   + '<button type="submit" name="action" value="restore_defaults" class="app-row" ' \
@@ -8354,39 +9794,37 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
 
 
     # ---- 记一笔 / 改一笔 ----
-    def _form_fields(self, recs, r=None):
+    def _form_fields(self, recs, r=None, mode="add"):
         r = r or {}
         cats1 = sorted({x["cat1"] for x in recs if x.get("cat1")})
         cats2 = sorted({x["cat2"] for x in recs if x.get("cat2")})
-        # 统一类别数据源：默认表 ∪ 配置表 ∪ 记录中出现过的类别（四类同一套逻辑）
-        # 支出=大类->小类两级；收入/转账/借贷=平铺小类。避免"胶囊看得到、弹窗选不到"
+        # 类别数据源：本地配置为准（用户改过什么就显示什么、顺序照配置）；
+        # 程序默认只在新用户/新空间预置与恢复默认时用，配置为空才兜底。
+        # 记录里出现但配置没有的类别附在末尾，避免编辑旧记录时选不到原类别。
         _cfg_cats = CONFIG.get("categories", {}) or {}
         def _rec_cats(types):
-            """某类型记录在大类/小类字段上出现过的类别集合。"""
             c1s, c2s = set(), set()
             for x in recs:
                 if effective_type(x) in types:
                     if x.get("cat1"): c1s.add(x["cat1"])
                     if x.get("cat2"): c2s.add(x["cat2"])
             return c1s, c2s
-        # 支出：默认 ∪ 配置 ∪ 记录，按 大类->小类 组织
-        cat_map = {k: set(v or []) for k, v in (DEFAULT_CATEGORIES.get("expense") or {}).items()}
-        for k, v in (_cfg_cats.get("expense") or {}).items():
-            cat_map.setdefault(k, set()).update(v or [])
-        for c in _rec_cats(("支出",))[0]:
-            cat_map.setdefault(c, set())
+        _exp_src = _cfg_cats.get("expense") or DEFAULT_CATEGORIES["expense"]
+        cat_map = {}
+        for k, v in _exp_src.items():
+            cat_map[k] = list(dict.fromkeys(v or []))
         for x in recs:
-            if x.get("type") == "支出" and x.get("cat1") and x.get("cat2"):
-                cat_map.setdefault(x["cat1"], set()).add(x["cat2"])
-        cat_map = {k: sorted(v) for k, v in cat_map.items()}
-        # 收入/转账/借贷：默认 ∪ 配置 ∪ 记录中该类型出现过的 cat2（有序去重，默认表在前）
+            if x.get("type") == "支出" and x.get("cat1"):
+                subs = cat_map.setdefault(x["cat1"], [])
+                if x.get("cat2") and x["cat2"] not in subs:
+                    subs.append(x["cat2"])
         def _flat_cats(kind, types):
             _seen, _out = set(), []
-            for _d in (DEFAULT_CATEGORIES.get(kind), _cfg_cats.get(kind)):
-                for _subs in cat_dict(kind, _d).values():
-                    for v in _subs or []:
-                        if v and v not in _seen:
-                            _seen.add(v); _out.append(v)
+            _src = _cfg_cats.get(kind) or DEFAULT_CATEGORIES.get(kind)
+            for _subs in cat_dict(kind, _src).values():
+                for v in _subs or []:
+                    if v and v not in _seen:
+                        _seen.add(v); _out.append(v)
             for v in sorted(_rec_cats(types)[1]):
                 if v and v not in _seen:
                     _seen.add(v); _out.append(v)
@@ -8394,7 +9832,7 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
         inc_cats = _flat_cats("income", ("收入",))
         tran_cats = cat_dict("transfer", _cfg_cats.get("transfer"))["转账"]
         loan_cats = list(LOAN_TYPES)
-        inc_map = cat_dict("income", _cfg_cats.get("income"))
+        inc_map = cat_dict("income", _cfg_cats.get("income") or DEFAULT_CATEGORIES["income"])
         tran_map = cat_dict("transfer", _cfg_cats.get("transfer"))
         # 商家：按使用次数排（可搜索下拉的数据 + 常用商家 chips），只取已有商家记录
         merch_count = {}
@@ -8448,10 +9886,12 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 for _a, _ in accts:
                     if _a not in acct_recent[_t][_pos]:
                         acct_recent[_t][_pos].append(_a)
-        # 服务端预渲染各类型/各账户位置的前 7 个胶囊 HTML，JS 切换类型时直接替换
+        # 服务端预渲染各类型/各账户位置的前 30 个胶囊 HTML，JS 切换类型时直接替换；
+        # 面板固定高、fitFixedPanel 按实际尺寸截断放不下的，末尾「全部」开完整弹窗，
+        # 给足数量才不会像以前只给 7 个那样面板下半截全空（2026-12-23 用户截图指出）
         def _acct_chips_html(items, all_id):
             return ("".join(f'<button type="button" class="chip cat-cell" data-v="{esc(a)}">{acct_badge(a)}{esc(a)}</button>'
-                            for a in items[:7])
+                            for a in items[:30])
                     + f'<button type="button" class="chip cat-cell" id="{all_id}">全部</button>')
         acct_chips_by_type = {}
         for _t in SEMANTIC_TYPES:
@@ -8463,9 +9903,52 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                     "ys": _acct_chips_html(_ys, "ysAllBtn"),
                     "normal": _acct_chips_html(_normal, "acctAllBtn"),
                 }
+        # 最近账户一行：按类型+账户位置分开，近90天次数按新近加权（30天半衰期），
+        # 最近常用的往前提；不足10个用该类型该位置全历史常用补，不混其他类型账户
+        _vis_accts = {a for a, _ in accts}
+        _today = datetime.now().date()
+        _ra_score = {t: {"account": {}, "account2": {}} for t in SEMANTIC_TYPES}
+        _ra_last = {t: {"account": {}, "account2": {}} for t in SEMANTIC_TYPES}
+        _ra_cnt = {t: {"account": {}, "account2": {}} for t in SEMANTIC_TYPES}
+        for x in recs:
+            _t = effective_type(x)
+            if _t not in _ra_score:
+                continue
+            _ts = x.get("ts") or ""
+            try:
+                _days = (_today - date.fromisoformat(_ts[:10])).days
+            except ValueError:
+                continue
+            for _pos in ("account", "account2"):
+                _a = x.get(_pos) or ""
+                if not _a or _a not in _vis_accts:
+                    continue
+                _ra_cnt[_t][_pos][_a] = _ra_cnt[_t][_pos].get(_a, 0) + 1
+                if _ts > _ra_last[_t][_pos].get(_a, ""):
+                    _ra_last[_t][_pos][_a] = _ts
+                if _days <= 90:
+                    _ra_score[_t][_pos][_a] = (_ra_score[_t][_pos].get(_a, 0.0)
+                                               + 0.5 ** (max(_days, 0) / 30.0))
+        recent_acct_by_type = {}
+        for _t in SEMANTIC_TYPES:
+            recent_acct_by_type[_t] = {}
+            for _pos in ("account", "account2"):
+                _ranked = sorted(_ra_score[_t][_pos],
+                                 key=lambda a: (_ra_score[_t][_pos][a],
+                                                _ra_last[_t][_pos].get(a, "")),
+                                 reverse=True)
+                if len(_ranked) < 10:
+                    _fill = sorted((a for a in _ra_cnt[_t][_pos] if a not in _ranked),
+                                   key=lambda a: (_ra_cnt[_t][_pos][a],
+                                                  _ra_last[_t][_pos].get(a, "")),
+                                   reverse=True)
+                    _ranked = (_ranked + _fill)[:10]
+                recent_acct_by_type[_t][_pos] = "".join(
+                    f'<button type="button" class="chip" data-v="{esc(a)}">{acct_badge(a)}{esc(a)}</button>'
+                    for a in _ranked[:10])
         member_chips_by_type = {
             _t: ("".join(f'<button type="button" class="chip cat-cell" data-v="{esc(m)}">{esc(m)}</button>'
-                         for m in member_recent[_t][:7])
+                         for m in member_recent[_t][:30])
                  + '<button type="button" class="chip cat-cell" id="memberAllBtn">全部</button>')
             for _t in SEMANTIC_TYPES
         }
@@ -8486,17 +9969,46 @@ f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
                 if _lc:
                     _defaults[_t][0] = _lc.get("cat1", "")
                     _defaults[_t][1] = _lc.get("cat2", "")
+        _remain_map = principal_remaining_map(recs)
+        _principals_js = [[x["uuid"], (x.get("ts") or "")[:10], effective_type(x),
+                           loan_counterparty(x), float(dec(x.get("amount") or 0)),
+                           float(_remain_map.get(x["uuid"], dec(0)))]
+                          for x in recs if effective_type(x) in ("借入", "借出")
+                          and dec(x.get("amount") or 0) > 0]
+        # 选择本金默认最近未还：新建、只还利息的 0 主记录、已有关联时自动选；
+        # 编辑历史非零还款/收款不自动挂，避免改别的字段顺带改数据
+        _principal_auto = bool(not r.get("uuid") or r.get("principal_of")
+                               or is_zero_interest_main(r))
         cat_js = ('<script>var CATDEFAULTS=' + json.dumps(_defaults, ensure_ascii=False) + ';var YSACCTS=' + json.dumps(sorted(a for a, g in CONFIG.get('account_groups', {}).items() if g == '应收应付'), ensure_ascii=False) + ';var INCCATS=' + json.dumps(inc_cats, ensure_ascii=False) + ';var TRANCATS=' + json.dumps(tran_cats, ensure_ascii=False) + ';var LOANCATS=' + json.dumps(loan_cats, ensure_ascii=False) + ';var INCMAP=' + json.dumps(inc_map, ensure_ascii=False) + ';var TRANMAP=' + json.dumps(tran_map, ensure_ascii=False) + ';var CATMAP=' + json.dumps(cat_map, ensure_ascii=False) +
                   ';var ALLCATS2=' + json.dumps(cats2, ensure_ascii=False) +
                   ';var MERCHANTS=' + json.dumps(merchants, ensure_ascii=False) +
                   ';var ACCTS=' + json.dumps(accts, ensure_ascii=False) +
                   ';var ACCT_CHIPS_BY_TYPE=' + json.dumps(acct_chips_by_type, ensure_ascii=False) +
+                  ';var RECENT_ACCT_BY_TYPE=' + json.dumps(recent_acct_by_type, ensure_ascii=False) +
                   ';var MEMBER_CHIPS_BY_TYPE=' + json.dumps(member_chips_by_type, ensure_ascii=False) +
                   ';var MEMBER_ALL_BY_TYPE=' + json.dumps(member_all_by_type, ensure_ascii=False) +
                   ';var ACCT_RECENT=' + json.dumps(acct_recent, ensure_ascii=False) +
-                  ';var MEMBER_RECENT=' + json.dumps(member_recent, ensure_ascii=False) + ';' +
+                  ';var MEMBER_RECENT=' + json.dumps(member_recent, ensure_ascii=False) +
+                  ';var PRINCIPALS=' + json.dumps(_principals_js, ensure_ascii=False) +
+                  ';var PRINCIPAL_AUTO=' + ('1' if _principal_auto else '0') + ';' +
                   """
 var c1=document.getElementById("cat1"),c2=document.getElementById("cat2"),dl=document.getElementById("cats2");
+// 商家自动带入只跟上一笔类别绑定：同类别保留、换类别清空；用户手动填/选的商家不自动清。
+// 编辑模式商家是原记录的，按手动处理；新增/复制/再记的预填商家记为自动带入。
+var _merchAuto=null,_merchManual=false;
+(function(){var mi=document.getElementById("merchant"),ts=document.getElementById("typeSel");
+if("__FORM_MODE__"!=="edit"&&mi&&mi.value&&ts)_merchAuto={v:mi.value,t:ts.value,c1:c1.value,c2:c2.value};})();
+function syncAutoMerchant(){if(!_merchAuto||_merchManual)return;
+var mi=document.getElementById("merchant"),ts=document.getElementById("typeSel");if(!mi||!ts)return;
+var same=(ts.value===_merchAuto.t&&c1.value===_merchAuto.c1&&c2.value===_merchAuto.c2);
+if(same&&!mi.value)mi.value=_merchAuto.v;
+else if(!same&&mi.value===_merchAuto.v)mi.value="";
+else return;
+if(window.syncFieldBtn)syncFieldBtn("商家",mi.value);
+markChips(document.getElementById("merchantChips"),mi.value);}
+window.syncAutoMerchant=syncAutoMerchant;
+document.addEventListener("input",function(e){if(e.target&&e.target.id==="merchant")_merchManual=true;});
+document.addEventListener("click",function(e){if(e.target&&e.target.closest&&e.target.closest("#merchantChips .chip,#merchAllList .chip"))_merchManual=true;},true);
 function escHtml(v){return v.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
 function fillCat2(list){dl.innerHTML=list.map(function(v){return "<option>"+escHtml(v)+"</option>";}).join("");}
 function markChips(box,val){if(!box)return;var bs=box.querySelectorAll(".chip");for(var i=0;i<bs.length;i++){bs[i].classList.toggle("on",bs[i].getAttribute("data-v")===val);}}
@@ -8512,10 +10024,67 @@ var lastAcct=document.getElementById("account");
 var acctBox=document.getElementById("acctChips");
 if(acctBox){acctBox.addEventListener("click",function(ev){var t=ev.target.closest?ev.target.closest(".chip"):ev.target;
 if(t&&(t.id==="acctAllBtn"||t.id==="ysAllBtn")){filterAcctChips();var sh0=document.getElementById("acctSheet");if(sh0)sh0.style.display="block";return;}
-if(t&&t.getAttribute("data-v")){lastAcct.value=t.getAttribute("data-v");syncFieldBtn(lastAcct.id==="account2"?"账户2":"账户",lastAcct.value);var sh=document.getElementById("acctSheet");if(sh)sh.style.display="none";markChips(acctBox,lastAcct.value);}});}
+if(t&&t.getAttribute("data-v")){lastAcct.value=t.getAttribute("data-v");syncFieldBtn(lastAcct.id==="account2"?"账户2":"账户",lastAcct.value);var sh=document.getElementById("acctSheet");if(sh)sh.style.display="none";markChips(acctBox,lastAcct.value);markChips(document.getElementById("recentAcctChips"),lastAcct.value);if(window.showCatPanel)showCatPanel();}});}
 markChips(document.getElementById("cats1chips"),c1.value);
 if(acctBox){markChips(acctBox,lastAcct.value);}
 refreshCat2(false);
+// 最近账户一行随当前类型+账户位置切换（服务端按近90天新近加权排好）
+function renderRecentAcct(t,pos){
+  var box=document.getElementById("recentAcctChips");if(!box)return;
+  if(!t){t=document.getElementById("typeSel").value;
+    pos=(t==="支出"||t==="收入")?"account":((lastAcct&&lastAcct.id==="account2")?"account2":"account");}
+  var key=t+"/"+pos;
+  if(box.dataset.raKey!==key){box.dataset.raKey=key;
+    // 划到最后加「全部」（2026-12-28 用户要求）：打开全部账户弹窗
+    box.innerHTML=(((RECENT_ACCT_BY_TYPE[t]||{})[pos])||"")
+      +"<button type='button' class='chip' id='recentAcctAllBtn'>全部</button>";
+    box.scrollLeft=0;}
+  markChips(box,lastAcct?lastAcct.value:"");
+}
+window.renderRecentAcct=renderRecentAcct;
+// 最近账户行桌面拖动滚动：按住左右拖（拖过不误选账户）、滚轮竖滚转横滚；
+// 手机触摸本来就能滑，不受影响（2026-12-23 用户指出网页版只能选中文字拖）
+(function(){
+  var row=document.getElementById("recentAcctChips");if(!row)return;
+  var down=false,startX=0,startL=0,moved=false;
+  row.addEventListener("pointerdown",function(e){
+    if(e.pointerType!=="mouse"||e.button>0)return;
+    down=true;moved=false;startX=e.clientX;startL=row.scrollLeft;
+  });
+  document.addEventListener("pointermove",function(e){
+    if(!down)return;
+    var dx=e.clientX-startX;
+    if(Math.abs(dx)>5){moved=true;row.classList.add("dragging");}
+    if(moved)row.scrollLeft=startL-dx;
+  });
+  document.addEventListener("pointerup",function(){
+    if(!down)return;down=false;row.classList.remove("dragging");
+    if(moved){var sup=function(ev){ev.stopPropagation();ev.preventDefault();
+      document.removeEventListener("click",sup,true);};
+      document.addEventListener("click",sup,true);
+      setTimeout(function(){document.removeEventListener("click",sup,true);},50);}
+  });
+  row.addEventListener("wheel",function(e){
+    if(row.scrollWidth<=row.clientWidth)return;
+    var d=Math.abs(e.deltaY)>Math.abs(e.deltaX)?e.deltaY:e.deltaX;
+    if(d){row.scrollLeft+=d;e.preventDefault();}
+  },{passive:false});
+})();
+// 保存键带金额（借鉴视频主按钮文案带具体金额，2026-12-24）：
+// 输了金额显示「保存 · 支出 ¥35.00」，点之前再确认一次；编辑页保持「保存修改」
+(function(){
+  var btn=document.querySelector(".kb-save");
+  var amt=document.querySelector('input[name="amount"]');
+  if(!btn||!amt||btn.id==="editSaveBtn")return;
+  var base=btn.textContent.trim();
+  function upd(){
+    var v=parseFloat(amt.value),t=document.getElementById("typeSel");
+    btn.textContent=(v>0&&t)?base+" · "+t.value+" ¥"+v.toFixed(2):base;
+  }
+  document.addEventListener("input",upd);
+  document.addEventListener("click",function(){setTimeout(upd,30);});
+  upd();
+})();
 // 账户/使用人胶囊按「当前交易类型 + 当前账户位置」的最近使用重排
 function renderChipsForType(){
   var t=document.getElementById("typeSel").value;
@@ -8530,6 +10099,7 @@ function renderChipsForType(){
   if(mb&&md)mb.innerHTML=md;
   var ml=document.getElementById("memberAllList"),ma=MEMBER_ALL_BY_TYPE[t]||MEMBER_ALL_BY_TYPE["支出"];
   if(ml&&ma)ml.innerHTML=ma;
+  renderRecentAcct(t,pos);
   if(window.filterAcctChips)filterAcctChips();
 }
 function filterAcctChips(){var _t=document.getElementById("typeSel").value;var _isYS=(_t==="借入"||_t==="收款")?1:((_t==="借出"||_t==="还款")?2:0);var _target=(lastAcct&&lastAcct.id==="account2")?2:1;var _showYS=_isYS&&_target===_isYS;var yc=document.getElementById("ysChips"),nc=document.getElementById("normalChips");if(yc)yc.style.display=_showYS?"flex":"none";if(nc)nc.style.display=_showYS?"none":"flex";var t=document.getElementById("typeSel").value;var isYS=(t==="借入"||t==="收款")?1:((t==="借出"||t==="还款")?2:0);var target=(lastAcct&&lastAcct.id==="account2")?2:1;document.querySelectorAll("#acctChips .chip[data-v],#acctAllList .chip[data-v]").forEach(function(b){var v=b.getAttribute("data-v");var show=true;if(isYS&&target===isYS)show=YSACCTS.indexOf(v)!==-1;if(isYS&&target!==isYS)show=YSACCTS.indexOf(v)===-1;b.style.display=show?"":"none";});if(window.fitAcctChips)fitAcctChips();}
@@ -8573,27 +10143,238 @@ function fitAcctChips(){
 }
 window.fitAcctChips=fitAcctChips;
 var _fitTimer=null;window.addEventListener("resize",function(){clearTimeout(_fitTimer);_fitTimer=setTimeout(fitAcctChips,120);});
+// 中间胶囊面板固定大小：按面板实际宽高只显示放得下的胶囊，
+// 放不下的隐藏，末尾「全部」保留打开完整弹窗；尺寸变化重算
+function fitFixedPanel(){
+  var dock=document.getElementById("numKb");if(!dock)return;
+  ["fieldCat","fieldAcct","fieldMore","fieldAttach"].forEach(function(id){
+    var p=document.getElementById(id);if(!p)return;
+    p.classList.add("fixed-panel");
+    if(p.style.display==="none")return;
+    var rect=p.getBoundingClientRect();if(!rect.width)return;
+    var limit;
+    if(window.innerWidth>=1000){
+      // 桌面：面板高随内容、上限 320。成员只有 8 个、报销 3 个这类面板
+      // 固定 320 下半截全空（2026-12-23 用户截图）；分类/账户/商家内容多，
+      // 仍截到 320 铺满。手机/平板一屏固定，高度照旧算满剩余空间
+      p.style.height="auto";
+      if(p.offsetHeight>320)p.style.height="320px";
+      limit=p.getBoundingClientRect().top+320-12;
+    }else{
+      var h=Math.max(100,dock.getBoundingClientRect().top-rect.top-10);
+      p.style.height=h+"px";
+      limit=p.getBoundingClientRect().bottom-12;
+    }
+    if(id==="fieldCat"){var _rm=document.getElementById("recentAcctWrap");
+      if(_rm&&_rm.style.display!=="none")limit-=_rm.offsetHeight+8;}
+    p.querySelectorAll(".chips").forEach(function(box){
+      if(box.closest&&box.closest(".sheet"))return;
+      if(!box.clientWidth||box.style.display==="none")return;
+      var chips=Array.prototype.slice.call(box.querySelectorAll(":scope > .chip"));
+      chips.forEach(function(c){if(c.dataset.fitHidden){c.style.display="";delete c.dataset.fitHidden;}});
+      var allBtn=null;
+      chips.forEach(function(c){if(c.textContent.trim()==="全部")allBtn=c;});
+      var hidden=0;
+      chips.forEach(function(c){
+        if(c===allBtn||c.style.display==="none")return;
+        if(c.getBoundingClientRect().bottom>limit){c.style.display="none";c.dataset.fitHidden="1";hidden++;}
+      });
+      if(hidden&&!allBtn){
+        allBtn=document.createElement("button");
+        allBtn.type="button";allBtn.className="chip cat-cell fit-all-btn";allBtn.textContent="全部";
+        allBtn.addEventListener("click",function(){
+          var open=p.style.overflowY==="auto";
+          p.style.overflowY=open?"hidden":"auto";
+          allBtn.textContent=open?"全部":"收起";
+        });
+        box.appendChild(allBtn);chips.push(allBtn);
+      }
+      if(allBtn&&allBtn.textContent.trim()==="全部"){
+        var guard=0;
+        while(allBtn.getBoundingClientRect().bottom>limit&&guard++<80){
+          var vis=chips.filter(function(c){return c!==allBtn&&c.style.display!=="none";});
+          if(!vis.length)break;
+          var last=vis[vis.length-1];
+          last.style.display="none";last.dataset.fitHidden="1";
+        }
+      }
+    });
+  });
+}
+window.fitFixedPanel=fitFixedPanel;
+// 切回分类面板（中间区默认常驻）：选完账户/成员/商家/标签/报销、关日期弹层后调用，
+// 避免中间区停在半空面板或全藏空白（2026-12-21 bug：选完日期中间空白）
+function showCatPanel(){
+  ["fieldAcct","fieldMore","fieldAttach"].forEach(function(id){
+    var el=document.getElementById(id);if(el)el.style.display="none";});
+  var fc=document.getElementById("fieldCat");if(fc)fc.style.display="";
+  scheduleFitPanel();
+}
+window.showCatPanel=showCatPanel;
+var _fpTimer=null;
+function scheduleFitPanel(){clearTimeout(_fpTimer);_fpTimer=setTimeout(fitFixedPanel,60);}
+window.addEventListener("resize",scheduleFitPanel);
+window.addEventListener("orientationchange",scheduleFitPanel);
+document.addEventListener("click",function(e){
+  if(e.target.closest&&e.target.closest(".field-tab,.type-tab,#catPickBtn,#interestModeBtn"))scheduleFitPanel();
+},true);
+document.addEventListener("focusin",scheduleFitPanel);
+document.addEventListener("focusout",scheduleFitPanel);
+fitFixedPanel();setTimeout(fitFixedPanel,400);
 document.querySelectorAll(".field-tab").forEach(function(b){b.addEventListener("click",function(){setTimeout(renderChipsForType,50);});});
-// 日期选择：改用底部弹层，不依赖隐藏输入框的原生弹层（原生弹层锚到 0,0 左上角且选不中）
+// 日期选择：一层自定义月历弹层（选日+时分步进+快捷），不再叠系统日期选择器
 var tsSheet=document.createElement("div");tsSheet.id="tsSheet";tsSheet.className="sheet";tsSheet.style.display="none";tsSheet.style.zIndex="120";
-tsSheet.innerHTML='<div class="sheet-box"><div class="sheet-head"><b>选择日期时间</b></div>'
-+'<div style="padding:12px"><input type="date" id="tsDate" style="width:100%;font-size:16px">'
-+'<input type="time" id="tsTime" style="width:100%;font-size:16px;margin-top:8px">'
-+'<button type="button" id="tsOk" class="btn" style="width:100%;margin-top:14px">确定</button></div></div>';
+tsSheet.innerHTML='<div class="sheet-box ts-box" style="max-width:420px"><div class="sheet-head"><b>选择日期时间</b></div>'
++'<div class="ts-scroll">'
++'<div style="display:flex;align-items:center;justify-content:space-between;margin:2px 0">'
++'<button type="button" id="tsPrev" class="chip" style="min-width:42px">‹</button>'
++'<b id="tsTitle" style="font-size:15.5px"></b>'
++'<button type="button" id="tsNext" class="chip" style="min-width:42px">›</button></div>'
++'<div style="display:grid;grid-template-columns:repeat(7,1fr);text-align:center;color:var(--muted);font-size:11.5px;margin-bottom:1px">'
++'<span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div>'
++'<div id="tsGrid" style="display:grid;grid-template-columns:repeat(7,1fr);gap:1px;text-align:center"></div>'
++'<div style="display:flex;gap:6px;margin:8px 0 2px">'
++'<button type="button" class="chip ts-quick" data-q="0">今天</button>'
++'<button type="button" class="chip ts-quick" data-q="-1">昨天</button>'
++'<button type="button" class="chip ts-quick" data-q="-2">前天</button>'
++'<button type="button" class="chip" id="tsNow">现在</button></div>'
++'<div class="ts-wheels">'
++'<div class="ts-wheel-wrap"><div class="ts-wheel-band"></div><div class="ts-wheel" id="tsHourWheel"><div class="ts-wheel-list"></div></div></div><span class="muted">时</span>'
++'<span style="font-size:18px;font-weight:700">:</span>'
++'<div class="ts-wheel-wrap"><div class="ts-wheel-band"></div><div class="ts-wheel" id="tsMinWheel"><div class="ts-wheel-list"></div></div></div><span class="muted">分</span>'
++'</div>'
++'<div style="display:flex;gap:6px;justify-content:center;margin-bottom:2px">'
++'<button type="button" class="chip ts-minq" data-m="0">00分</button>'
++'<button type="button" class="chip ts-minq" data-m="15">15分</button>'
++'<button type="button" class="chip ts-minq" data-m="30">30分</button>'
++'<button type="button" class="chip ts-minq" data-m="45">45分</button></div>'
++'</div>'
++'<div class="ts-foot">'
++'<button type="button" id="tsCancel" class="btn btn-ghost" style="flex:1">取消</button>'
++'<button type="button" id="tsOk" class="btn" style="flex:1.4;background:var(--primary);color:#fff;border-color:var(--primary)">确定</button>'
++'</div></div>';
 document.body.appendChild(tsSheet);
-var db=document.querySelector(".field-tab[data-f=日期]");if(db)db.addEventListener("click",function(){var ti=document.getElementById("tsInput");var v=(ti&&ti.value||"").replace("T"," ");var dp=document.getElementById("tsDate"),tp=document.getElementById("tsTime");if(dp)dp.value=v.slice(0,10)||new Date().toISOString().slice(0,10);if(tp)tp.value=v.slice(11,16)||"12:00";tsSheet.style.display="block";});
-var tsc=document.getElementById("tsSheetClose");if(tsc)tsc.addEventListener("click",function(){tsSheet.style.display="none";});
-tsSheet.addEventListener("click",function(e){if(e.target===tsSheet)tsSheet.style.display="none";});
-var tok=document.getElementById("tsOk");if(tok)tok.addEventListener("click",function(){var dp=document.getElementById("tsDate"),tp=document.getElementById("tsTime");var d=dp&&dp.value||"",hm=tp&&tp.value||"12:00";if(d){var ti=document.getElementById("tsInput");if(ti)ti.value=d+"T"+hm;syncFieldBtn("日期",d.slice(5).replace("-","/")+" "+hm);}tsSheet.style.display="none";});
+var _ts={vy:0,vm:0,sy:0,sm:0,sd:0,h:12,mi:0};
+function _pad(n){return (n<10?"0":"")+n;}
+// 时分滚轮：填充、吸附居中、滚动停稳回写 _ts，点行直选，桌面可拖
+function _wheelFill(id,count){
+  var list=document.querySelector("#"+id+" .ts-wheel-list"),html="";
+  for(var i=0;i<count;i++)html+='<div class="ts-wheel-item" data-v="'+i+'">'+_pad(i)+'</div>';
+  list.innerHTML=html;
+}
+_wheelFill("tsHourWheel",24);_wheelFill("tsMinWheel",60);
+function _wheelItemH(el){var it=el.querySelector(".ts-wheel-item");return it?it.offsetHeight:32;}
+function _wheelNearest(el){var max=el.querySelectorAll(".ts-wheel-item").length-1;
+  return Math.max(0,Math.min(max,Math.round(el.scrollTop/_wheelItemH(el))));}
+function _wheelMark(el,val){el.querySelectorAll(".ts-wheel-item").forEach(function(it){
+  it.classList.toggle("on",+it.dataset.v===val);});}
+function _wheelTo(el,val,smooth){_wheelMark(el,val);
+  el.scrollTo({top:val*_wheelItemH(el),behavior:smooth?"smooth":"auto"});}
+function _syncWheels(smooth){
+  var hw=document.getElementById("tsHourWheel"),mw=document.getElementById("tsMinWheel");
+  if(_wheelNearest(hw)!==_ts.h)_wheelTo(hw,_ts.h,smooth);else _wheelMark(hw,_ts.h);
+  if(_wheelNearest(mw)!==_ts.mi)_wheelTo(mw,_ts.mi,smooth);else _wheelMark(mw,_ts.mi);
+}
+function _wheelBind(id,key){
+  var el=document.getElementById(id),timer=null,drag=null;
+  el.addEventListener("scroll",function(){
+    _wheelMark(el,_wheelNearest(el));
+    clearTimeout(timer);
+    timer=setTimeout(function(){_ts[key]=_wheelNearest(el);_wheelMark(el,_ts[key]);},90);
+  },{passive:true});
+  el.addEventListener("click",function(e){
+    var it=e.target.closest(".ts-wheel-item");
+    if(!it||el._dragMovedAt&&Date.now()-el._dragMovedAt<200)return;
+    _ts[key]=+it.dataset.v;_wheelTo(el,_ts[key],true);
+  });
+  el.addEventListener("pointerdown",function(e){
+    if(e.pointerType!=="mouse")return;
+    drag={y:e.clientY,top:el.scrollTop,moved:false};
+    el.style.scrollSnapType="none";el.setPointerCapture(e.pointerId);
+  });
+  el.addEventListener("pointermove",function(e){
+    if(!drag)return;
+    var dy=e.clientY-drag.y;
+    if(Math.abs(dy)>3)drag.moved=true;
+    el.scrollTop=drag.top-dy;
+  });
+  function _dragEnd(){
+    if(!drag)return;
+    var wasMoved=drag.moved;drag=null;
+    el.style.scrollSnapType="";
+    if(wasMoved){el._dragMovedAt=Date.now();
+      _ts[key]=_wheelNearest(el);_wheelTo(el,_ts[key],true);}
+  }
+  el.addEventListener("pointerup",_dragEnd);
+  el.addEventListener("pointercancel",_dragEnd);
+}
+_wheelBind("tsHourWheel","h");_wheelBind("tsMinWheel","mi");
+function _tsRender(){
+  document.getElementById("tsTitle").textContent=_ts.vy+"年"+_ts.vm+"月";
+  _syncWheels(true);
+  var first=new Date(_ts.vy,_ts.vm-1,1),startDow=first.getDay();
+  var days=new Date(_ts.vy,_ts.vm,0).getDate(),prevDays=new Date(_ts.vy,_ts.vm-1,0).getDate();
+  var today=new Date(),html="";
+  for(var i=0;i<42;i++){
+    var d=i-startDow+1,y=_ts.vy,m=_ts.vm,dim=false;
+    if(d<1){d=prevDays+d;m--;dim=true;if(m<1){m=12;y--;}}
+    else if(d>days){d=d-days;m++;dim=true;if(m>12){m=1;y++;}}
+    var sel=(y===_ts.sy&&m===_ts.sm&&d===_ts.sd);
+    var isToday=(y===today.getFullYear()&&m===today.getMonth()+1&&d===today.getDate());
+    html+='<button type="button" class="ts-day" data-y="'+y+'" data-m="'+m+'" data-d="'+d+'" style="border:none;cursor:pointer;'
+      +'border-radius:50%;'
+      +(sel?'background:var(--primary);color:#fff;font-weight:700;':'background:transparent;color:'+(dim?'var(--muted)':'var(--ink)')+';')
+      +(isToday&&!sel?'box-shadow:inset 0 0 0 1.5px var(--primary);':'')
+      +'">'+d+'</button>';
+  }
+  document.getElementById("tsGrid").innerHTML=html;
+}
+document.getElementById("tsGrid").addEventListener("click",function(e){
+  var b=e.target.closest(".ts-day");if(!b)return;
+  _ts.sy=+b.dataset.y;_ts.sm=+b.dataset.m;_ts.sd=+b.dataset.d;
+  _ts.vy=_ts.sy;_ts.vm=_ts.sm;_tsRender();
+});
+document.getElementById("tsPrev").addEventListener("click",function(){_ts.vm--;if(_ts.vm<1){_ts.vm=12;_ts.vy--;} _tsRender();});
+document.getElementById("tsNext").addEventListener("click",function(){_ts.vm++;if(_ts.vm>12){_ts.vm=1;_ts.vy++;} _tsRender();});
+tsSheet.querySelectorAll(".ts-quick").forEach(function(b){b.addEventListener("click",function(){
+  var d=new Date();d.setDate(d.getDate()+(+b.dataset.q));
+  _ts.sy=d.getFullYear();_ts.sm=d.getMonth()+1;_ts.sd=d.getDate();_ts.vy=_ts.sy;_ts.vm=_ts.sm;_tsRender();
+});});
+document.getElementById("tsNow").addEventListener("click",function(){
+  var d=new Date();_ts.sy=d.getFullYear();_ts.sm=d.getMonth()+1;_ts.sd=d.getDate();
+  _ts.vy=_ts.sy;_ts.vm=_ts.sm;_ts.h=d.getHours();_ts.mi=d.getMinutes();_tsRender();
+});
+tsSheet.querySelectorAll(".ts-minq").forEach(function(b){b.addEventListener("click",function(){_ts.mi=+b.dataset.m;_tsRender();});});
+var db=document.querySelector(".field-tab[data-f=日期]");
+if(db)db.addEventListener("click",function(){
+  var ti=document.getElementById("tsInput"),v=(ti&&ti.value||"").replace("T"," ");
+  var mt=v.match(/(\d{4})-(\d{2})-(\d{2})[ ](\d{2}):(\d{2})/),now=new Date();
+  if(mt){_ts.sy=+mt[1];_ts.sm=+mt[2];_ts.sd=+mt[3];_ts.h=+mt[4];_ts.mi=+mt[5];}
+  else{_ts.sy=now.getFullYear();_ts.sm=now.getMonth()+1;_ts.sd=now.getDate();_ts.h=now.getHours();_ts.mi=now.getMinutes();}
+  _ts.vy=_ts.sy;_ts.vm=_ts.sm;tsSheet.style.display="block";
+  _tsRender();_syncWheels(false);
+  requestAnimationFrame(function(){_syncWheels(false);});
+});
+tsSheet.addEventListener("click",function(e){if(e.target===tsSheet){tsSheet.style.display="none";showCatPanel();}});
+document.getElementById("tsCancel").addEventListener("click",function(){tsSheet.style.display="none";showCatPanel();});
+document.getElementById("tsOk").addEventListener("click",function(){
+  _ts.h=_wheelNearest(document.getElementById("tsHourWheel"));
+  _ts.mi=_wheelNearest(document.getElementById("tsMinWheel"));
+  var d=_ts.sy+"-"+_pad(_ts.sm)+"-"+_pad(_ts.sd),hm=_pad(_ts.h)+":"+_pad(_ts.mi);
+  var ti=document.getElementById("tsInput");
+  if(ti){ti.value=d+"T"+hm;ti.dispatchEvent(new Event("change",{bubbles:true}));ti.dispatchEvent(new Event("input",{bubbles:true}));}
+  var _sel=new Date(_ts.sy,_ts.sm-1,_ts.sd,_ts.h,_ts.mi);syncFieldBtn("日期",Math.abs(Date.now()-_sel.getTime())<60000?"现在":(_ts.sm+"/"+_ts.sd+" "+hm));
+  tsSheet.style.display="none";showCatPanel();
+});
 var msh=document.getElementById("merchSheet");if(msh)msh.addEventListener("click",function(e){if(e.target===msh)msh.style.display="none";});
-var mal=document.getElementById("merchAllList");if(mal)mal.addEventListener("click",function(e){var t=e.target;if(t.getAttribute&&t.getAttribute("data-v")){var mi=document.getElementById("merchant");mi.value=t.getAttribute("data-v");syncFieldBtn("商家",mi.value);document.getElementById("merchSheet").style.display="none";}});
+var mal=document.getElementById("merchAllList");if(mal)mal.addEventListener("click",function(e){var t=e.target;if(t.getAttribute&&t.getAttribute("data-v")){var mi=document.getElementById("merchant");mi.value=t.getAttribute("data-v");syncFieldBtn("商家",mi.value);document.getElementById("merchSheet").style.display="none";showCatPanel();}});
 var mab=document.getElementById("merchAllBtn");if(mab)mab.addEventListener("click",function(){document.getElementById("merchSheet").style.display="block";});
 var msc=document.getElementById("merchSheetClose");if(msc)msc.addEventListener("click",function(){document.getElementById("merchSheet").style.display="none";});
 var ms=document.getElementById("merchSearch");if(ms)ms.addEventListener("input",function(){document.querySelectorAll("#merchAllList .chip").forEach(function(b){b.style.display=(b.textContent.indexOf(ms.value)!==-1)?"":"none";});});
 var mc=document.getElementById("memberChips");if(mc)mc.addEventListener("click",function(e){var t=e.target;
 if(t&&t.id==="memberAllBtn"){var sh=document.getElementById("memberSheet");if(sh)sh.style.display="block";return;}
-if(t&&t.getAttribute&&t.getAttribute("data-v")){var sel=document.querySelector("select[name=member]");if(sel){sel.value=t.getAttribute("data-v");syncFieldBtn("成员",sel.value);markChips(mc,sel.value);}var sh2=document.getElementById("memberSheet");if(sh2)sh2.style.display="none";}});
-var mball=document.getElementById("memberAllList");if(mball)mball.addEventListener("click",function(e){var t=e.target;if(t&&t.getAttribute&&t.getAttribute("data-v")){var sel=document.querySelector("select[name=member]");if(sel){sel.value=t.getAttribute("data-v");syncFieldBtn("成员",sel.value);markChips(document.getElementById("memberChips"),sel.value);}var sh=document.getElementById("memberSheet");if(sh)sh.style.display="none";}});
+if(t&&t.getAttribute&&t.getAttribute("data-v")){var sel=document.querySelector("select[name=member]");if(sel){sel.value=t.getAttribute("data-v");syncFieldBtn("成员",sel.value);markChips(mc,sel.value);}var sh2=document.getElementById("memberSheet");if(sh2)sh2.style.display="none";showCatPanel();}});
+var mball=document.getElementById("memberAllList");if(mball)mball.addEventListener("click",function(e){var t=e.target;if(t&&t.getAttribute&&t.getAttribute("data-v")){var sel=document.querySelector("select[name=member]");if(sel){sel.value=t.getAttribute("data-v");syncFieldBtn("成员",sel.value);markChips(document.getElementById("memberChips"),sel.value);}var sh=document.getElementById("memberSheet");if(sh)sh.style.display="none";showCatPanel();}});
 var msc2=document.getElementById("memberSheetClose");if(msc2)msc2.addEventListener("click",function(){var sh=document.getElementById("memberSheet");if(sh)sh.style.display="none";});
 var msh2=document.getElementById("memberSheet");if(msh2)msh2.addEventListener("click",function(e){if(e.target===msh2)msh2.style.display="none";});
 var mbs=document.getElementById("memberSearch");if(mbs)mbs.addEventListener("input",function(){document.querySelectorAll("#memberAllList .chip").forEach(function(b){b.style.display=(b.textContent.indexOf(mbs.value)!==-1)?"":"none";});});
@@ -8602,7 +10383,7 @@ var _mer=document.getElementById("merchant");if(_mer)_mer.addEventListener("inpu
 var _mem=document.querySelector("select[name=member]");if(_mem)_mem.addEventListener("change",function(){syncFieldBtn("成员",_mem.value);});
 var _tag=document.getElementById("tags");if(_tag)_tag.addEventListener("input",function(){syncFieldBtn("标签",_tag.value);});
 var _attach=document.querySelector('input[name=attach]');if(_attach)_attach.addEventListener('change',function(){var n=_attach.files&&_attach.files.length||0;syncFieldBtn("附件",n?("附件 "+n):"");var _sl=document.getElementById("attachSelList");if(_sl){if(n){var _names=[];for(var i=0;i<n;i++)_names.push(_attach.files[i].name);_sl.textContent="已选 "+n+" 个："+_names.join("、");}else{_sl.textContent="图片或 PDF，可多选";}}});
-document.querySelectorAll(".field-tab").forEach(function(b){b.addEventListener("click",function(){var f=b.getAttribute("data-f");document.getElementById("fieldCat").style.display=(f==="类别")?"":"none";document.getElementById("fieldAcct").style.display=(f==="账户"||f==="账户2")?"":"none";var _fa=document.getElementById("fieldAttach");if(_fa)_fa.style.display=(f==="附件")?"":"none";if(f==="账户2")lastAcct=document.getElementById("account2");if(f==="账户")lastAcct=document.getElementById("account");document.getElementById("fieldMore").style.display=(["成员","商家","标签","报销"].indexOf(f)!==-1)?"":"none";
+document.querySelectorAll(".field-tab").forEach(function(b){b.addEventListener("click",function(){var f=b.getAttribute("data-f");document.getElementById("fieldCat").style.display=(["账户","账户2","成员","商家","标签","报销","附件"].indexOf(f)===-1)?"":"none";document.getElementById("fieldAcct").style.display=(f==="账户"||f==="账户2")?"":"none";var _fa=document.getElementById("fieldAttach");if(_fa)_fa.style.display=(f==="附件")?"":"none";if(f==="账户2")lastAcct=document.getElementById("account2");if(f==="账户")lastAcct=document.getElementById("account");document.getElementById("fieldMore").style.display=(["成员","商家","标签","报销"].indexOf(f)!==-1)?"":"none";
 ["fieldMember","fieldMerchant","merchantChipsWrap","tagsChipsWrap","fieldReimburse"].forEach(function(id){var el=document.getElementById(id);if(el)el.style.display="none";});
 if(f==="成员")document.getElementById("fieldMember").style.display="";
 if(f==="商家"){document.getElementById("fieldMerchant").style.display="";document.getElementById("merchantChipsWrap").style.display="";}
@@ -8614,7 +10395,7 @@ if(!t||!t.getAttribute("data-v"))return;var v=t.getAttribute("data-v");
 document.querySelector("select[name=reimburse]").value=v;
 rbc.querySelectorAll(".chip").forEach(function(b){b.classList.toggle("on",b===t);});
 var rb=document.querySelector(".field-tab[data-f=报销]");
-if(rb){rb.textContent=t.textContent;rb.classList.toggle("on",v!=="0");}});
+if(rb){rb.textContent=t.textContent;rb.classList.toggle("on",v!=="0");}showCatPanel();});
 var ase=document.getElementById("acctSearch");if(ase)ase.addEventListener("input",function(){document.querySelectorAll("#acctAllList .chip").forEach(function(b){var v=b.getAttribute("data-v")||"";b.style.display=(v.indexOf(ase.value)!==-1)?"":"none";});});
 var asc=document.getElementById("acctSheetClose");if(asc)asc.addEventListener("click",function(){document.getElementById("acctSheet").style.display="none";});
 var asheet=document.getElementById("acctSheet");if(asheet)asheet.addEventListener("click",function(e){if(e.target===asheet)asheet.style.display="none";});
@@ -8623,7 +10404,7 @@ document.querySelectorAll("input,textarea,select").forEach(function(el){el.addEv
 (function(){function _guard(_f){if(!_f)return;_f.addEventListener("submit",function(){if(window._defaultsCleared)return;var _t=document.getElementById("typeSel").value;var _c2=document.getElementById("cat2");if(!_c2.value){var _d=CATDEFAULTS[_t]||[];if(["借入","借出","还款","收款"].indexOf(_t)!==-1){document.getElementById("cat1").value=_t;_c2.value=_t;}else if(_t==="转账"){if(_d[1]&&(TRANCATS||[]).indexOf(_d[1])!==-1){document.getElementById("cat1").value=_d[0]||"";_c2.value=_d[1];}else{document.getElementById("cat1").value="转账";_c2.value=(TRANCATS&&TRANCATS[0])||"转账";}}else if(_d[1]){document.getElementById("cat1").value=_d[0]||"";_c2.value=_d[1];}}});}_guard(document.getElementById("addForm"));_guard(document.getElementById("editForm"));})();
         // 清空默认：把预填的类别、账户、成员、商家、标签、备注、利息都清空（金额也清空）
 document.addEventListener("click",function(e){if(!e.target||e.target.id!=="clearDefaultsBtn")return;
-window._defaultsCleared=true;CATDEFAULTS={};if(typeof catByType!=="undefined")catByType={};
+window._defaultsCleared=true;_merchManual=true;CATDEFAULTS={};if(typeof catByType!=="undefined")catByType={};
 var _amt=document.querySelector("input[name=amount]");if(_amt)_amt.value="";
 ["cat1","cat2","account","account2","merchant","tags"].forEach(function(id){var el=document.getElementById(id);if(el)el.value="";});
 var _ms=document.querySelector("select[name=member]");if(_ms)_ms.value="";
@@ -8631,7 +10412,7 @@ var _rs=document.querySelector("select[name=reimburse]");if(_rs)_rs.value="0";
 var _note=document.querySelector("input[name=note]");if(_note)_note.value="";
 var _int=document.getElementById("interestIncluded");if(_int)_int.value="0";
 var _imb=document.getElementById("interestModeBtn");if(_imb)_imb.textContent="利息";
-var _iw=document.getElementById("interestWrap");if(_iw){var _inp=_iw.querySelector("input[name=interest]");if(_inp){_inp.value="";_inp.style.display="none";}}
+var _iw=document.getElementById("interestWrap");if(_iw){var _inp=_iw.querySelector("input[name=interest]");if(_inp){_inp.value="";_inp.style.display="none";}}var _ps=document.getElementById("principalSel");if(_ps)_ps.value="";
 if(typeof _intShown!=="undefined")_intShown=false;
 var _pb=document.getElementById("catPickBtn");if(_pb){_pb.textContent="选择类别";_pb.classList.remove("on");}
 ["账户","账户2","成员","商家","标签"].forEach(function(f){syncFieldBtn(f,"");});
@@ -8639,17 +10420,22 @@ var _rb=document.querySelector(".field-tab[data-f=报销]");if(_rb){_rb.textCont
 document.querySelectorAll(".cat-cell[data-c2],#acctChips .chip,#memberChips .chip,#merchantChips .chip,#tagsChips .chip").forEach(function(b){b.classList.remove("on");});
 var _rbc=document.getElementById("reimburseChips");if(_rbc)_rbc.querySelectorAll(".chip").forEach(function(b){b.classList.toggle("on",b.getAttribute("data-v")==="0");});
 if(window.renderChipsForType)renderChipsForType();});
-var imb=document.getElementById("interestModeBtn");var _intShown=false;if(imb)imb.addEventListener("click",function(){var w=document.getElementById("interestWrap");var inp=w.querySelector("input[name=interest]");if(!_intShown){_intShown=true;inp.style.display="";imb.textContent="金额不含利息";return;}var h=document.getElementById("interestIncluded");h.value=(h.value==="1")?"0":"1";imb.textContent=(h.value==="1")?"金额含利息":"金额不含利息";});
+var imb=document.getElementById("interestModeBtn");var _intInp=document.querySelector("input[name=interest]");var _intShown=!!(_intInp&&_intInp.value);if(imb)imb.addEventListener("click",function(){var w=document.getElementById("interestWrap");var inp=w.querySelector("input[name=interest]");if(window.bkEvalInput){bkEvalInput(document.querySelector("input[name=amount]"));bkEvalInput(inp);}if(!_intShown){_intShown=true;inp.style.display="";imb.textContent="金额不含利息";return;}var h=document.getElementById("interestIncluded");h.value=(h.value==="1")?"0":"1";imb.textContent=(h.value==="1")?"金额含利息":"金额不含利息";var _amtInp=document.querySelector("input[name=amount]");var _iv=parseFloat(inp.value);if(_amtInp&&isFinite(_iv)&&_iv!==0){var _av=parseFloat(_amtInp.value);if(!isFinite(_av))_av=0;_av+=(h.value==="1")?_iv:-_iv;_amtInp.value=String(Math.round(_av*100)/100);}});
 var _pb=document.getElementById("catPickBtn");if(_pb&&document.getElementById("cat2").value)_pb.textContent=document.getElementById("cat2").value;
 var sheet=document.createElement("div");sheet.id="catSheet";sheet.style.cssText="display:none;position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:100";
 sheet.innerHTML="<div style='position:absolute;left:0;right:0;bottom:0;max-height:75vh;background:var(--card,#fff);border-radius:16px 16px 0 0;padding:12px;overflow:auto'>"
-+"<div style='display:flex;justify-content:space-between;align-items:center'><b>选择类别</b><input id='catSearch' placeholder='搜索' style='width:40%'><a class='btn' href='/settings/cats'>管理</a></div>"
++"<div class='sheet-head'><b>选择类别</b><input id='catSearch' placeholder='搜索'><a class='btn' href='/settings/cats'>管理</a></div>"
 +"<div id='catTree'></div></div>";
 document.body.appendChild(sheet);
 var _catGrp="";
+// 分类胶囊淡彩分色：常见大类固定色，其余按名字哈希落 8 色之一，同大类同色
+var CAT_COLOR={"餐饮":0,"食品":0,"交通":1,"行车":1,"购物":2,"居住":3,"住房":3,"家居":3,"娱乐":4,"休闲":4,"医疗":5,"健康":5,"教育":6,"学习":6,"人情":7,"社交":7,"金融":7,"投资":7,"收入":3,"工资":3,"转账":1,"借入":4,"借出":4,"还款":6,"收款":6};
+function catColorClass(k){if(!k)return "";var n=CAT_COLOR[k];if(n===undefined){n=0;for(var i=0;i<k.length;i++)n=(n*31+k.charCodeAt(i))%8;}return "cc"+n;}
+function paintCatChips(root){(root||document).querySelectorAll(".chip[data-c1],.cat-cell[data-c1]").forEach(function(el){var cc=catColorClass(el.getAttribute("data-c1"));if(cc)el.classList.add(cc);});}
+paintCatChips(document);
 function renderTree(q){var t=document.getElementById("typeSel").value;var box=document.getElementById("catTree");var html="";
 var curC1=document.getElementById("cat1").value,curC2=document.getElementById("cat2").value;
-function chipHTML(k,c){var on=(k===curC1&&c===curC2)?" on":"";return "<button type='button' class='chip cat-sheet-chip"+on+"' data-c1='"+escHtml(k||"")+"' data-c2='"+escHtml(c)+"'>"+escHtml(c||k)+"</button>";}
+function chipHTML(k,c){var on=(k===curC1&&c===curC2)?" on":"";return "<button type='button' class='chip cat-sheet-chip "+catColorClass(k)+on+"' data-c1='"+escHtml(k||"")+"' data-c2='"+escHtml(c)+"'>"+escHtml(c||k)+"</button>";}
 var groups={};
 if(t==="支出")groups=CATMAP;
 else if(t==="收入")groups=INCMAP;
@@ -8668,8 +10454,8 @@ box.querySelectorAll("[data-c2]").forEach(function(el){el.addEventListener("clic
 if(["借入","借出","还款","收款"].indexOf(_c1)!==-1)setType(_c1);
 document.getElementById("cat1").value=_c1;document.getElementById("cat2").value=_c2;document.getElementById("catPickBtn").textContent=catBtnLabel(_c1,_c2);
 if(catByType[document.getElementById("typeSel").value])catByType[document.getElementById("typeSel").value][0]=_c1,catByType[document.getElementById("typeSel").value][1]=_c2;
-markCatCells();sheet.style.display="none";});});}
-document.getElementById("catPickBtn").addEventListener("click",function(){var fc=document.getElementById("fieldCat");if(fc.style.display!=="none"){sheet.style.display="block";renderTree("");}else{fc.style.display="";document.getElementById("fieldAcct").style.display="none";document.getElementById("fieldMore").style.display="none";}});
+markCatCells();syncAutoMerchant();sheet.style.display="none";});});}
+document.getElementById("catPickBtn").addEventListener("click",function(){var fc=document.getElementById("fieldCat");if(fc.style.display!=="none"){sheet.style.display="block";renderTree("");}else{showCatPanel();}});
 document.querySelectorAll("#catAllBtn,.cat-all-btn").forEach(function(cab){cab.addEventListener("click",function(){sheet.style.display="block";renderTree("");});});
 var _csc=document.getElementById("catSheetClose");if(_csc)_csc.addEventListener("click",function(){sheet.style.display="none";});
 sheet.addEventListener("click",function(e){if(e.target===sheet)sheet.style.display="none";});
@@ -8680,7 +10466,10 @@ var lastLoanType=(["借入","借出","还款","收款"].indexOf(document.getElem
 function catBtnLabel(c1,c2){if(["借入","借出","还款","收款"].indexOf(c1)!==-1&&c2&&c2!==c1)return c1+"·"+c2;return c2||c1||"选择类别";}
 var IS_EDIT=__IS_EDIT__;
 if(IS_EDIT){catByType[document.getElementById("typeSel").value]=[document.getElementById("cat1").value,document.getElementById("cat2").value,document.getElementById("account").value,document.getElementById("account2").value];}
-function focusAmount(){var a=document.querySelector('input[name=amount]');if(a&&!(a.value&&parseFloat(a.value)!==0)){a.focus();}}
+function focusAmount(){var a=document.querySelector('input[name=amount]');if(a&&window.innerWidth>=1000&&window.matchMedia('(pointer:fine)').matches&&!(a.value&&parseFloat(a.value)!==0)){a.focus();}}
+function refreshPrincipal(){var w=document.getElementById("principalWrap");var sel=document.getElementById("principalSel");if(!w||!sel)return;var t=document.getElementById("typeSel").value;var show=(t==="还款"||t==="收款");w.style.display=show?"flex":"none";if(!show)return;var want=(t==="还款")?"借入":"借出";var cp=(t==="还款")?document.getElementById("account2").value:document.getElementById("account").value;var tsd=(document.getElementById("tsInput").value||"").slice(0,10);var cur=sel.value;var cands=PRINCIPALS.filter(function(x){return x[2]===want&&x[3]===cp&&(!tsd||x[1]<=tsd);}).sort(function(a,b){return a[1]<b[1]?1:-1;});var html="<option value=''>不关联本金</option>";cands.forEach(function(x){html+="<option value='"+x[0]+"'>"+x[1]+" "+x[2]+" ¥"+x[4].toFixed(2)+" "+escHtml(x[3])+(x[5]>0.005?("（未还 ¥"+x[5].toFixed(2)+"）"):"（已还清）")+"</option>";});sel.innerHTML=html;if(cur&&cands.some(function(x){return x[0]===cur;})){sel.value=cur;}else if(PRINCIPAL_AUTO&&cands.length){var d=cands.filter(function(x){return x[5]>0.005;})[0]||cands[0];sel.value=d[0];}else{sel.value="";}}
+["account","account2","tsInput"].forEach(function(id){var el=document.getElementById(id);if(el){el.addEventListener("change",refreshPrincipal);el.addEventListener("blur",refreshPrincipal);}});
+document.addEventListener("click",function(e){if(e.target&&e.target.closest&&e.target.closest("#acctChips .chip,#acctAllList .chip"))setTimeout(refreshPrincipal,50);});
 function setType(t){var prev=document.getElementById("typeSel").value;
 catByType[prev]=[document.getElementById("cat1").value,document.getElementById("cat2").value,document.getElementById("account").value,document.getElementById("account2").value];
 document.getElementById("typeSel").value=t;
@@ -8690,16 +10479,64 @@ if(!catByType[t]&&CATDEFAULTS[t]&&!window._defaultsCleared)catByType[t]=CATDEFAU
 if(catByType[t]){if(catByType[t][2]){document.getElementById("account").value=catByType[t][2];syncFieldBtn("账户",catByType[t][2]);}if(catByType[t][3]){document.getElementById("account2").value=catByType[t][3];syncFieldBtn("账户2",catByType[t][3]);}document.getElementById("cat1").value=catByType[t][0];document.getElementById("cat2").value=catByType[t][1];var pb=document.getElementById("catPickBtn");if(pb)pb.textContent=catBtnLabel(catByType[t][0],catByType[t][1]);}
 if(window._cat2Items!==undefined){var _cl=(t==="收入")?INCCATS:((t==="转账")?TRANCATS:((["借入","借出","还款","收款"].indexOf(t)!==-1)?TRANCATS:ALLCATS2));window._cat2Items=_cl.map(function(k){return [k,0];});}
 var rb=document.querySelector(".field-tab[data-f=报销]");if(rb)rb.style.display=(t==="支出")?"":"none";var b2=document.querySelector(".field-tab[data-f=账户2]");if(b2)b2.style.display=(t==="收入"||t==="支出")?"none":"";var ar=document.querySelector(".field-tab[data-f=→]");if(ar){ar.style.display=(t==="收入"||t==="支出")?"none":"";ar.textContent="→";}["成员","商家"].forEach(function(f){var b=document.querySelector(".field-tab[data-f="+f+"]");if(b)b.style.display=(f==="成员"||t==="收入"||t==="支出")?"":"none";});
-var iw=document.getElementById("interestWrap");if(iw)iw.style.display=(["借入","借出","还款","收款"].indexOf(t)!==-1)?"flex":"none";
+var iw=document.getElementById("interestWrap");if(iw)iw.style.display=(["借入","借出","还款","收款"].indexOf(t)!==-1)?"flex":"none";if(window.refreshPrincipal)refreshPrincipal();
 
 var aw=document.getElementById("acct2Wrap");var al=document.getElementById("acctLabel");if(al)al.textContent=(t==="收入")?"到账账户":(t==="支出")?"付款账户":(t==="转账"||t==="借出"||t==="还款")?"转出账户":"转入账户";var al2=document.querySelector("#acct2Wrap label");if(al2)al2.textContent=(t==="借入"||t==="收款")?"转出账户":"转入账户";if(aw)aw.style.display="none";
 var e=document.getElementById("catGridExp"),i=document.getElementById("catGridInc");
-if(e&&i){e.style.display=(t==="支出")?"flex":"none";i.style.display=(t==="收入")?"flex":"none";var tr=document.getElementById("catGridTran");if(tr)tr.style.display=(t==="转账")?"flex":"none";var lo=document.getElementById("catGridLoan");if(lo)lo.style.display=(["借入","借出","还款","收款"].indexOf(t)!==-1)?"flex":"none";}if(window.markCatCells)markCatCells();focusAmount();}
+if(e&&i){e.style.display=(t==="支出")?"flex":"none";i.style.display=(t==="收入")?"flex":"none";var tr=document.getElementById("catGridTran");if(tr)tr.style.display=(t==="转账")?"flex":"none";var lo=document.getElementById("catGridLoan");if(lo)lo.style.display=(["借入","借出","还款","收款"].indexOf(t)!==-1)?"flex":"none";}if(window.markCatCells)markCatCells();syncAutoMerchant();if(window.renderRecentAcct)renderRecentAcct();focusAmount();}
 document.querySelectorAll(".type-tab:not(.field-tab)").forEach(function(b){b.addEventListener("click",function(){
 document.querySelectorAll(".type-tab:not(.field-tab)").forEach(function(x){x.classList.remove("on");});b.classList.add("on");
 var t=b.getAttribute("data-t");
 setType(t==="借贷"?lastLoanType:t);});});
 setType(document.getElementById("typeSel").value);setTimeout(focusAmount,200);
+// 中间面板左右滑切换类型：左滑下一个、右滑上一个（收入→支出→转账→借贷，到头停不循环）。
+// 只在中间固定面板触发；最近账户横滑行、输入框、弹层内不触发，备注系统键盘状态不触发；
+// 滑动成立后吞掉随后的 click，胶囊点选不受影响。触摸与鼠标拖动都走 Pointer Events。
+(function(){
+var ORDER=["收入","支出","转账","借贷"];
+var sx=0,sy=0,tracking=false,swiped=false;
+function curIdx(){var t=document.getElementById("typeSel").value;
+  if(["借入","借出","还款","收款"].indexOf(t)!==-1)return 3;
+  var i=ORDER.indexOf(t);return i===-1?1:i;}
+function go(dir){var i=curIdx()+dir;if(i<0||i>=ORDER.length)return;
+  var tabs=document.querySelectorAll(".type-tab:not(.field-tab)");
+  tabs.forEach(function(x){x.classList.toggle("on",x.getAttribute("data-t")===ORDER[i]);});
+  setType(ORDER[i]==="借贷"?lastLoanType:ORDER[i]);
+  if(window.showCatPanel)showCatPanel();
+  if(window.scheduleFitPanel)scheduleFitPanel();}
+["fieldCat","fieldAcct","fieldMore","fieldAttach"].forEach(function(id){
+  var p=document.getElementById(id);if(!p)return;
+  function excluded(e){return document.body.classList.contains("sys-kb")||
+    (e.target.closest&&e.target.closest("#recentAcctChips,.recent-acct-row,input,select,textarea,.sheet"));}
+  function start(x,y){sx=x;sy=y;tracking=true;swiped=false;}
+  function end(x,y){if(!tracking)return;tracking=false;
+    var dx=x-sx,dy=y-sy;
+    if(Math.abs(dx)>=45&&Math.abs(dx)>Math.abs(dy)*1.2){swiped=true;go(dx<0?1:-1);}}
+  // 手机 WebView 里 Pointer Events 横滑常被滚动接管发 pointercancel、收不到 pointerup，
+  // 改 touchstart/touchend 为主（passive 不挡滚动），鼠标拖动走 pointer 双保险。
+  p.addEventListener("touchstart",function(e){
+    if(excluded(e)||!e.touches.length)return;
+    start(e.touches[0].clientX,e.touches[0].clientY);
+  },{passive:true});
+  p.addEventListener("touchend",function(e){
+    if(!e.changedTouches.length)return;
+    end(e.changedTouches[0].clientX,e.changedTouches[0].clientY);
+  },{passive:true});
+  p.addEventListener("touchcancel",function(){tracking=false;},{passive:true});
+  p.addEventListener("pointerdown",function(e){
+    if(e.pointerType!=="mouse"||excluded(e))return;
+    start(e.clientX,e.clientY);
+  });
+  p.addEventListener("pointerup",function(e){
+    if(e.pointerType!=="mouse")return;
+    end(e.clientX,e.clientY);
+  });
+  p.addEventListener("click",function(e){
+    if(swiped){swiped=false;e.preventDefault();e.stopPropagation();}
+  },true);
+});
+window._swipeTypeGo=go;
+})();
 function markCatCells(){document.querySelectorAll(".cat-cell[data-c2]").forEach(function(b){b.classList.toggle("on",b.getAttribute("data-c2")===document.getElementById("cat2").value&&(b.getAttribute("data-c1")||"")===(document.getElementById("cat1").value||""));});}
 markCatCells();
 document.querySelectorAll(".cat-cell[data-c2]").forEach(function(b){b.addEventListener("click",function(){
@@ -8708,7 +10545,7 @@ if(["借入","借出","还款","收款"].indexOf(_c1)!==-1&&document.getElementB
 c1.value=_c1;refreshCat2(false);c2.value=_c2;renderCat2Chips();
 var _pb2=document.getElementById("catPickBtn");if(_pb2)_pb2.textContent=catBtnLabel(_c1,_c2);
 if(catByType[document.getElementById("typeSel").value])catByType[document.getElementById("typeSel").value][0]=_c1,catByType[document.getElementById("typeSel").value][1]=_c2;
-markCatCells();});});
+markCatCells();syncAutoMerchant();});});
 """ + COMBO_JS + """
 makeCombo("cat1","cat1List",Object.keys(CATMAP).map(function(k){return [k,0];}),function(v){refreshCat2(true);});
 
@@ -8717,14 +10554,319 @@ makeCombo("merchant","merchantList",MERCHANTS,function(v){markChips(document.get
 makeCombo("account","accountList",ACCTS,function(v){markChips(document.getElementById("acctChips"),v);});
 makeCombo("account2","account2List",ACCTS,function(v){markChips(document.getElementById("acctChips"),v);});
 var merchInput=document.getElementById("merchant"),merchBox=document.getElementById("merchantChips");
-if(merchBox){merchBox.addEventListener("click",function(ev){var t=ev.target;if(t.classList&&t.classList.contains("chip")&&t.getAttribute("data-v")){merchInput.value=t.getAttribute("data-v");markChips(this,merchInput.value);syncFieldBtn("商家",merchInput.value);}});markChips(merchBox,merchInput.value);}
+if(merchBox){merchBox.addEventListener("click",function(ev){var t=ev.target;if(t.classList&&t.classList.contains("chip")&&t.getAttribute("data-v")){merchInput.value=t.getAttribute("data-v");markChips(this,merchInput.value);syncFieldBtn("商家",merchInput.value);if(window.showCatPanel)showCatPanel();}});markChips(merchBox,merchInput.value);}
+var recentAcctBox=document.getElementById("recentAcctChips");
+if(recentAcctBox){markChips(recentAcctBox,lastAcct?lastAcct.value:"");recentAcctBox.addEventListener("click",function(ev){var t=ev.target.closest?ev.target.closest(".chip"):ev.target;if(t&&t.id==="recentAcctAllBtn"){if(window.filterAcctChips)filterAcctChips();var _sh=document.getElementById("acctSheet");if(_sh)_sh.style.display="block";return;}if(t&&t.getAttribute("data-v")){var _tgt=lastAcct||document.getElementById("account");_tgt.value=t.getAttribute("data-v");markChips(recentAcctBox,_tgt.value);markChips(acctBox,_tgt.value);syncFieldBtn(_tgt.id==="account2"?"账户2":"账户",_tgt.value);_tgt.dispatchEvent(new Event("change",{bubbles:true}));}});}
 // 标签 chips：点一下追加一个标签（已有的不再重复加）
 var tagsInput=document.getElementById("tags"),tagsBox=document.getElementById("tagsChips");
 function markTagChips(){if(!tagsBox)return;var cur=tagsInput.value.split(/\\s+/).filter(Boolean);tagsBox.querySelectorAll(".chip").forEach(function(b){b.classList.toggle("on",cur.indexOf(b.getAttribute("data-v"))!==-1);});}
 if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=ev.target;if(t.classList&&t.classList.contains("chip")){var v=t.getAttribute("data-v");var cur=tagsInput.value.split(/\\s+/).filter(Boolean);var _i=cur.indexOf(v);if(_i===-1)cur.push(v);else cur.splice(_i,1);tagsInput.value=cur.join(" ");syncFieldBtn("标签",tagsInput.value);markTagChips();}});}
-// 保存条已改为静态排在表单末尾（不悬浮、不吸底），聚焦时无需隐藏
+// ===== 常驻数字键盘（挖财式固定底部，不弹出）：点金额/利息框切换输入目标，
+// 窄屏金额框只读不弹系统键盘，宽屏可物理键盘打算式、回车/失焦求值 =====
+(function(){
+var kb=document.getElementById("numKb");if(!kb)return;
+var amtInp=document.querySelector("input[name=amount]");
+var intInp=document.querySelector("input[name=interest]");
+var target=amtInp;
+var wideMq=window.matchMedia("(min-width:1000px)");
+function evalExpr(str){
+  var txt=String(str||"").replace(/×/g,"*").replace(/÷/g,"/").replace(/−/g,"-").replace(/\\s+/g,"");
+  if(!txt)return null;
+  var toks=txt.match(/\\d+(?:\\.\\d*)?|\\.\\d+|[+\\-*/()]/g);
+  if(!toks||toks.join("")!==txt)return null;
+  var pos=0;
+  function peek(){return pos<toks.length?toks[pos]:null;}
+  function take(){return toks[pos++];}
+  function parseExpr(){var v=parseTerm();while(peek()==="+"||peek()==="-"){var op=take();var r=parseTerm();if(v===null||r===null)return null;v=(op==="+")?v+r:v-r;}return v;}
+  function parseTerm(){var v=parseFactor();while(peek()==="*"||peek()==="/"){var op=take();var r=parseFactor();if(v===null||r===null)return null;if(op==="*"){v=v*r;}else{if(r===0)return null;v=v/r;}}return v;}
+  function parseFactor(){var t=take();if(t===undefined)return null;
+    if(t==="-"){var v=parseFactor();return v===null?null:-v;}
+    if(t==="+")return parseFactor();
+    if(t==="("){var v2=parseExpr();if(take()!==")")return null;return v2;}
+    var n=parseFloat(t);return isFinite(n)?n:null;}
+  var out=parseExpr();
+  if(out===null||pos!==toks.length||!isFinite(out))return null;
+  return out;
+}
+window.bkEvalExpr=evalExpr;
+function hint(msg){var h=document.getElementById("kbHint");if(h)h.textContent=msg||"";}
+function evalInput(inp){
+  if(!inp)return true;
+  var v=String(inp.value||"").trim();
+  if(!v){inp.classList.remove("kb-err");return true;}
+  var n=evalExpr(v);
+  if(n===null){inp.classList.add("kb-err");hint("算式不对，检查一下");return false;}
+  inp.classList.remove("kb-err");hint("");
+  inp.value=n.toFixed(2);
+  inp.dispatchEvent(new Event("input",{bubbles:true}));
+  return true;
+}
+window.bkEvalInput=evalInput;
+function applyReadonly(){
+  var ro=!wideMq.matches||window.matchMedia("(pointer:coarse)").matches;
+  [amtInp,intInp].forEach(function(i){if(i)i.readOnly=ro;});
+}
+function setTarget(inp){
+  if(!inp)return;
+  target=inp;
+  [amtInp,intInp].forEach(function(i){if(i)i.classList.toggle("kb-target",i===inp);});
+  var lb=document.getElementById("kbTargetLabel");
+  if(lb)lb.innerHTML="正在输入：<b>"+(inp.getAttribute("data-kb-input")||"金额")+"</b>";
+}
+function measureDock(){
+  document.documentElement.style.setProperty("--kb-dock-h",kb.offsetHeight+"px");
+}
+document.body.classList.add("has-kb-dock");
+[amtInp,intInp].forEach(function(inp){
+  if(!inp)return;
+  inp.addEventListener("click",function(){setTarget(inp);});
+  inp.addEventListener("focus",function(){setTarget(inp);});
+  inp.addEventListener("keydown",function(e){
+    if(e.key==="Enter"){e.preventDefault();evalInput(inp);}
+  });
+  inp.addEventListener("blur",function(){if(wideMq.matches)evalInput(inp);});
+});
+kb.addEventListener("mousedown",function(e){
+  if(e.target.closest&&e.target.closest("input,.field-tab"))return;
+  e.preventDefault();});
+kb.addEventListener("click",function(e){
+  var b=e.target.closest?e.target.closest("button[data-k]"):null;
+  if(!b||!target)return;
+  var k=b.getAttribute("data-k");
+  var v=String(target.value||"");
+  if(k==="clear"){target.value="";hint("");target.classList.remove("kb-err");}
+  else if(k==="="){evalInput(target);}
+  else if(k==="⌫"){target.value=v.slice(0,-1);}
+  else if("+-×÷".indexOf(k)!==-1){
+    if(!v&&k!=="-")return;
+    if(/[+\-×÷]$/.test(v))v=v.slice(0,-1);
+    target.value=v+k;
+  }
+  else if(k==="."){
+    var seg=v.split(/[+\-×÷]/).pop();
+    if(seg.indexOf(".")!==-1)return;
+    target.value=v+(seg===""?"0.":".");
+  }
+  else{target.value=v+k;}
+  target.classList.remove("kb-err");hint("");
+  target.dispatchEvent(new Event("input",{bubbles:true}));
+});
+// 宽屏把备注+字段胶囊搬回主表单列，窄屏搬回键盘坞吸底（断点与 CSS 同步 1000）
+var _noteRow=kb.querySelector(".note-inline"),_fieldTabs=document.getElementById("fieldTabs"),
+    _noteHome=document.getElementById("noteTabsHome"),_sysBar=document.getElementById("sysKbBar");
+function placeNoteTabs(){
+  if(!_noteRow||!_fieldTabs||!_noteHome)return;
+  if(wideMq.matches){
+    _noteHome.appendChild(_noteRow);_noteHome.appendChild(_fieldTabs);
+    _noteHome.style.display="";
+  }else{
+    kb.insertBefore(_noteRow,_sysBar);kb.insertBefore(_fieldTabs,_sysBar);
+    _noteHome.style.display="none";
+  }
+  measureDock();if(window.scheduleFitPanel)scheduleFitPanel();
+}
+placeNoteTabs();
+if(window.fitFixedPanel)fitFixedPanel();
+if(wideMq.addEventListener)wideMq.addEventListener("change",placeNoteTabs);
+// 桌面小键盘拖动：抓顶部条拖到任意位置，位置存 localStorage（本机浏览器），
+// 双击顶部条复位右下角；窄屏不拖、恢复吸底，拖过的位置拉回宽屏仍在
+var _kbHead=kb.querySelector(".numkb-head");
+function clampKbPos(x,y){
+  return [Math.max(0,Math.min(x,window.innerWidth-kb.offsetWidth)),
+          Math.max(0,Math.min(y,window.innerHeight-kb.offsetHeight))];
+}
+function applyKbPos(){
+  if(!wideMq.matches){kb.style.left="";kb.style.top="";kb.style.right="";kb.style.bottom="";return;}
+  var p=null;
+  try{p=JSON.parse(localStorage.getItem("bkKbPos")||"null");}catch(e){}
+  if(p&&isFinite(p.x)&&isFinite(p.y)){
+    var c=clampKbPos(p.x,p.y);
+    kb.style.left=c[0]+"px";kb.style.top=c[1]+"px";kb.style.right="auto";kb.style.bottom="auto";
+  }else{kb.style.left="";kb.style.top="";kb.style.right="";kb.style.bottom="";}
+}
+if(_kbHead){
+  _kbHead.title="拖动小键盘，双击复位";
+  _kbHead.addEventListener("pointerdown",function(e){
+    if(!wideMq.matches||e.button>0)return;
+    var r=kb.getBoundingClientRect(),dx=e.clientX-r.left,dy=e.clientY-r.top;
+    kb.classList.add("dragging");
+    function mv(ev){
+      var c=clampKbPos(ev.clientX-dx,ev.clientY-dy);
+      kb.style.left=c[0]+"px";kb.style.top=c[1]+"px";kb.style.right="auto";kb.style.bottom="auto";
+    }
+    function up(){
+      document.removeEventListener("pointermove",mv);
+      document.removeEventListener("pointerup",up);
+      kb.classList.remove("dragging");
+      var r2=kb.getBoundingClientRect();
+      try{localStorage.setItem("bkKbPos",JSON.stringify({x:r2.left,y:r2.top}));}catch(e){}
+    }
+    document.addEventListener("pointermove",mv);
+    document.addEventListener("pointerup",up);
+    e.preventDefault();
+  });
+  _kbHead.addEventListener("dblclick",function(){
+    if(!wideMq.matches)return;
+    try{localStorage.removeItem("bkKbPos");}catch(e){}
+    applyKbPos();
+  });
+}
+applyKbPos();
+if(wideMq.addEventListener)wideMq.addEventListener("change",applyKbPos);
+window.addEventListener("resize",applyKbPos);
+window.addEventListener("resize",function(){applyReadonly();measureDock();});
+if(window.ResizeObserver)new ResizeObserver(measureDock).observe(kb);
+// 点备注/商家等需要打字的框（窄屏）：隐藏数字键盘格，系统键盘升起替代，
+ // 备注行+字段胶囊+再记/完成/保存操作条吸底保留在系统键盘上方；
+ // 失焦或点完成恢复数字键盘。宽屏物理键盘无遮挡，不隐藏。
+function isTextInp(el){
+  if(!el||(el.tagName!=="INPUT"&&el.tagName!=="TEXTAREA"))return false;
+  if(el===amtInp||el===intInp||el.readOnly)return false;
+  var t=(el.getAttribute("type")||"text").toLowerCase();
+  return t==="text"||t==="search"||t==="";
+}
+function syncSysBar(){
+  var sv=kb.querySelector(".kb-save"),ag=kb.querySelector(".kb-again");
+  var ssv=document.getElementById("sysKbSave"),sag=document.getElementById("sysKbAgain");
+  if(ssv&&sv)ssv.disabled=!!sv.disabled;
+  if(sag&&ag)sag.disabled=!!ag.disabled;
+}
+document.addEventListener("focusin",function(e){
+  if(wideMq.matches||!isTextInp(e.target))return;
+  document.body.classList.add("sys-kb");syncSysBar();measureDock();
+  if(!kb.contains(e.target))setTimeout(function(){
+    e.target.scrollIntoView({block:"center",behavior:"smooth"});},80);
+});
+document.addEventListener("focusout",function(){
+  setTimeout(function(){
+    if(!isTextInp(document.activeElement)){
+      document.body.classList.remove("sys-kb");measureDock();}
+  },60);
+});
+var _done=document.getElementById("sysKbDone");
+if(_done)_done.addEventListener("mousedown",function(e){e.preventDefault();});
+if(_done)_done.addEventListener("click",function(){
+  if(document.activeElement)document.activeElement.blur();
+  document.body.classList.remove("sys-kb");measureDock();});
+var _ssv=document.getElementById("sysKbSave");
+if(_ssv)_ssv.addEventListener("click",function(){
+  var sv=kb.querySelector(".kb-save");if(sv&&!sv.disabled)sv.click();});
+var _sag=document.getElementById("sysKbAgain");
+if(_sag)_sag.addEventListener("click",function(){
+  var ag=kb.querySelector(".kb-again");if(ag&&!ag.disabled)ag.click();});
+var _note=document.querySelector("input[name=note]");
+if(_note)_note.addEventListener("keydown",function(e){
+  if(e.key==="Enter"){e.preventDefault();_note.blur();}});
+applyReadonly();setTarget(amtInp);measureDock();
+[document.getElementById("addForm"),document.getElementById("editForm")].forEach(function(f){
+  if(!f)return;
+  f.addEventListener("submit",function(e){
+    var _ti=document.getElementById("tsInput");
+    if(_ti&&!_ti.value){var _n=new Date(),_p=function(x){return (x<10?"0":"")+x;};
+      _ti.value=_n.getFullYear()+"-"+_p(_n.getMonth()+1)+"-"+_p(_n.getDate())+"T"+_p(_n.getHours())+":"+_p(_n.getMinutes());}
+    var _acct=document.getElementById("account");
+    if(_acct&&!_acct.value.trim()){e.preventDefault();hint("请选择账户");
+      var _ab=document.querySelector('.field-tab[data-f="账户"]');
+      if(_ab){_ab.click();if(window.bkShake)bkShake(_ab);}return;}
+    if(amtInp&&!amtInp.value.trim()&&!(intInp&&intInp.value.trim())){
+      e.preventDefault();hint("请填金额");setTarget(amtInp);
+      if(window.bkShake)bkShake(amtInp);return;}
+    var okA=evalInput(amtInp);
+    var okI=evalInput(intInp);
+    if(!okA||!okI){
+      e.preventDefault();
+      var bad=!okA?amtInp:intInp;
+      setTarget(bad);if(window.bkShake)bkShake(bad);
+      bad.scrollIntoView({block:"center",behavior:"smooth"});
+    }
+  });
+});
+})();
+// ===== 编辑变更标记：改过的字段胶囊加红点，底部摘要旧→新，无改动保存置灰 =====
+(function(){
+if("__FORM_MODE__"!=="edit")return;
+var saveBtn=document.getElementById("editSaveBtn");
+var summary=document.getElementById("editChangeSummary");
+if(!saveBtn)return;
+function val(id){var el=document.getElementById(id);return el?String(el.value||""):"";}
+function qv(sel){var el=document.querySelector(sel);return el?String(el.value||""):"";}
+function num(s){var n=parseFloat(s);return isFinite(n)?n:0;}
+function fmtNum(s){return "¥"+num(s).toFixed(2);}
+function snap(){
+  var rem=document.querySelectorAll("input[name=remove_att]:checked").length;
+  var att=document.querySelector("input[name=attach]");
+  return {
+    type:val("typeSel"),cat1:val("cat1"),cat2:val("cat2"),
+    amount:qv("input[name=amount]"),interest:qv("input[name=interest]"),
+    interestIncluded:val("interestIncluded"),principal:val("principalSel"),
+    account:val("account"),account2:val("account2"),
+    member:qv("select[name=member]"),ts:val("tsInput"),
+    merchant:val("merchant"),tags:val("tags"),note:qv("input[name=note]"),
+    reimburse:qv("select[name=reimburse]"),ledger:qv("select[name=ledger]"),
+    attChange:rem+((att&&att.files)?att.files.length:0)
+  };
+}
+var orig=snap();
+function setDot(el,on){
+  if(!el)return;
+  var d=el.querySelector(".changed-dot");
+  if(on&&!d){d=document.createElement("span");d.className="changed-dot";el.appendChild(d);}
+  if(!on&&d)d.remove();
+}
+function tabDot(f,on){setDot(document.querySelector('.field-tab[data-f="'+f+'"]'),on);}
+var RB={"0":"非报销","1":"待报销","2":"已报销"};
+function check(){
+  var cur=snap();var parts=[];
+  function diff(key,label,fmt,dotFn){
+    var changed=(key==="amount"||key==="interest")
+      ? Math.abs(num(cur[key])-num(orig[key]))>0.004
+      : cur[key]!==orig[key];
+    if(dotFn)dotFn(changed);
+    if(changed){
+      var o=fmt?fmt(orig[key]):(orig[key]||"空");
+      var n=fmt?fmt(cur[key]):(cur[key]||"空");
+      parts.push(label+" "+o+" → "+n);
+    }
+    return changed;
+  }
+  diff("type","类型");
+  var catChanged=(cur.cat1!==orig.cat1||cur.cat2!==orig.cat2);
+  setDot(document.getElementById("catPickBtn"),catChanged);
+  if(catChanged)parts.push("类别 "+(orig.cat2||orig.cat1||"空")+" → "+(cur.cat2||cur.cat1||"空"));
+  var amtChanged=diff("amount","金额",fmtNum);
+  var dot=document.getElementById("amtDot");
+  if(dot)dot.style.display=amtChanged?"":"none";
+  diff("interest","利息",function(s){return s?fmtNum(s):"无";});
+  if(cur.interestIncluded!==orig.interestIncluded&&!amtChanged)parts.push("利息含/不含已切换");
+  diff("principal","关联本金",function(s){return s?"已关联":"不关联";});
+  diff("account","账户",null,function(on){tabDot("账户",on);});
+  diff("account2","账户2",null,function(on){tabDot("账户2",on);});
+  diff("member","成员",null,function(on){tabDot("成员",on);});
+  diff("ts","日期",function(s){return s.replace("T"," ");},function(on){tabDot("日期",on);});
+  diff("merchant","商家",null,function(on){tabDot("商家",on);});
+  diff("tags","标签",null,function(on){tabDot("标签",on);});
+  diff("note","备注");
+  diff("reimburse","报销",function(s){return RB[s]||s;},function(on){tabDot("报销",on);});
+  diff("ledger","账本");
+  var attChanged=cur.attChange!==orig.attChange;
+  tabDot("附件",attChanged);
+  if(attChanged)parts.push("附件有增删");
+  var has=parts.length>0;
+  saveBtn.disabled=!has;
+  if(summary){
+    summary.textContent=has?("已改动："+parts.join("；")):"";
+    summary.classList.toggle("show",has);
+  }
+}
+check();
+setInterval(check,400);
+document.addEventListener("click",function(){setTimeout(check,60);});
+document.addEventListener("input",function(){setTimeout(check,30);});
+document.addEventListener("change",function(){setTimeout(check,30);});
+})();
 </script>""")
-        cat_js = cat_js.replace("__IS_EDIT__", "true" if r.get("uuid") else "false")
+        cat_js = cat_js.replace("__IS_EDIT__", "true" if mode == "edit" else "false")
+        cat_js = cat_js.replace("__FORM_MODE__", mode)
         # 大类 chips（服务端直接渲染）
         chips1 = "".join(f'<button type="button" class="chip" data-v="{esc(c)}">{esc(c)}</button>' for c in cats1)
         from collections import Counter as _Counter
@@ -8741,8 +10883,8 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
                 if k not in _out:
                     _out.append(k)
             return [(k, 0) for k in _out]
-        _top = _quick("支出", 15)
-        _top_inc = _quick("收入", 16)
+        _top = _quick("支出", 40)
+        _top_inc = _quick("收入", 40)
         _on = lambda c1, c2: " on" if (c1, c2) == (r.get("cat1", ""), r.get("cat2", "")) else ""
         cat_grid_loan = '<div class="chips" id="catGridLoan" style="display:none">' + "".join(
             f'<button type="button" class="chip cat-cell{_on(_g, c)}" data-c1="{esc(_g)}" data-c2="{esc(c)}">{esc(c if c == _g else _g + "·" + c)}</button>'
@@ -8758,7 +10900,11 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
             for (c1, c2), _ in _top) + '<button type="button" class="chip cat-cell" id="catAllBtn">全部</button></div>'
         # 常用商家 chips（前 12 个，点选填入）
         merch_chips = "".join(f'<button type="button" class="chip" data-v="{esc(m)}">{esc(m)}</button>'
-                              for m, _ in merchants[:7]) + '<button type="button" class="chip cat-cell" id="merchAllBtn">全部</button>'
+                              for m, _ in merchants[:40]) + '<button type="button" class="chip cat-cell" id="merchAllBtn">全部</button>'
+        # 最近账户一行常驻分类面板底部横向滑动，内容由 JS 按当前类型+账户位置填充
+        # （recent_acct_by_type，近90天新近加权；见上方计算）
+        recent_acct = ('<div id="recentAcctWrap"><h3>最近账户</h3>'
+                       '<div class="recent-acct-row" id="recentAcctChips"></div></div>')
         merch_sheet = ('<div id="merchSheet" class="sheet" style="display:none"><div class="sheet-box">'
             '<div class="sheet-head"><b>选择商家</b>'
             '<input id="merchSearch" placeholder="搜索"><a class="btn" href="/settings/merchants">管理</a></div><div class="chips" id="merchAllList">'
@@ -8819,6 +10965,82 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
                        f'<input name="refund_of" value="{esc(_rf_of)}" placeholder="原支出的记录编号，留空=不是退款" autocomplete="off"></div>'
                        + _rf_note +
                        '<p class="muted">记退款：先到原支出的编辑页点“记退款”，这里会自动填好分类和账户；退款金额填正数，账户填实际收到退款的账户（可以和原付款账户不同）。</p></div>')
+        # 编辑已有利息的借贷记录：利息框直接展开带出金额（原来值在隐藏框里，
+        # 按钮只写「利息」，看起来像没带出；保存不点开也会把利息带上）。
+        # 金额框显示总付/总收（本金+利息，如本金 0+利息 350 显示 350），
+        # 模式为「金额含利息」，保存时服务端减利息还原落库本金；
+        # 切到「金额不含利息」时前端把金额框换算回本金，拆分等价、总额不变。
+        _has_int = r.get("interest") not in (None, "", 0)
+        _form_amount = (fnum(dec(r.get("amount") or 0) + dec(r.get("interest") or 0))
+                        if _has_int else r.get("amount", ""))
+        _prin_cands = principal_candidates(recs, r)
+        _prin_sel = r.get("principal_of") or ""
+        if not _prin_sel and _principal_auto:
+            _dp = default_principal(recs, r)
+            _prin_sel = _dp["uuid"] if _dp else ""
+        _prin_opts = '<option value="">不关联本金</option>' + "".join(
+            f'<option value="{esc(x["uuid"])}"{" selected" if x["uuid"] == _prin_sel else ""}>'
+            f'{esc((x.get("ts") or "")[:10])} {esc(effective_type(x))} '
+            f'¥{money(x["amount"])} {esc(loan_counterparty(x))}'
+            f'{"（未还 ¥" + money(_remain_map.get(x["uuid"], dec(0))) + "）" if _remain_map.get(x["uuid"], dec(0)) > dec("0.005") else "（已还清）"}</option>'
+            for x in _prin_cands)
+        # 常驻数字键盘坞：挖财式 5 列 4 行贴页面最底部（导航栏隐藏），
+        # 再记=保存并继续（编辑为返回详情，退款禁用），保存键占右列两行、主题色；
+        # 备注行与字段胶囊吸在键盘上方常驻可见
+        if mode == "edit":
+            _kb_again = (f'<a class="kb-key kb-txt kb-again" style="font-size:15px" '
+                         f'href="/record?id={esc(r.get("uuid", ""))}">返回详情</a>')
+            _kb_save = '<button type="submit" id="editSaveBtn" class="kb-save">保存修改</button>'
+            _kb_summary = '<div id="editChangeSummary"></div>'
+        elif _rf_of:
+            _kb_again = '<button type="button" class="kb-txt kb-again" disabled>再记</button>'
+            _kb_save = '<button type="submit" class="kb-save">保存</button>'
+            _kb_summary = ""
+        else:
+            _kb_again = ('<button type="submit" name="save_continue" value="1" '
+                         'class="kb-txt kb-again">再记</button>')
+            _kb_save = (f'<button type="submit" class="kb-save">'
+                        f'{"保存副本" if mode == "copy" else "保存"}</button>')
+            _kb_summary = ""
+        # 日期胶囊：新增/复制默认当前时间显示「现在」，编辑旧记录显示具体 M/D HH:mm
+        if mode != "edit":
+            _date_lbl = "现在"
+        else:
+            try:
+                _dt = datetime.strptime(ts[:16], "%Y-%m-%dT%H:%M")
+                _date_lbl = f"{_dt.month}/{_dt.day} {_dt:%H:%M}"
+            except Exception:
+                _date_lbl = ts[:16]
+        _field_tabs = ('<div class="chips" id="fieldTabs">' + "".join(
+            f'<button type="button" class="chip cat-cell field-tab{" on" if v and not (x == "报销" and v == "非报销") else ""}" data-f="{x}">{esc(v) if v else x}</button>'
+            for x, v in (("日期", _date_lbl), ("账户", r.get("account", "")), ("→", ""),
+                         ("账户2", r.get("account2", "") or ""),
+                         ("成员", r.get("member", DEFAULT_MEMBER)),
+                         ("商家", r.get("merchant", "")), ("标签", " ".join(r.get("tags") or [])),
+                         ("报销", {0: "非报销", 1: "待报销", 2: "已报销"}[_rv]),
+                         ("附件", ""))) + '</div>')
+        _note_row = (f'<div class="note-inline"><input name="note" '
+                     f'value="{esc(r.get("note", ""))}" placeholder="输入备注…"></div>')
+        def _key(k, cls=""):
+            return f'<button type="button" data-k="{k}" class="{cls}">{k}</button>'
+        _again_lbl = "返回详情" if mode == "edit" else "再记"
+        _save_lbl = "保存修改" if mode == "edit" else ("保存副本" if mode == "copy" else "保存")
+        _sys_bar = ('<div id="sysKbBar">'
+                    f'<button type="button" id="sysKbAgain">{_again_lbl}</button>'
+                    '<button type="button" id="sysKbDone">完成</button>'
+                    f'<button type="button" id="sysKbSave">{_save_lbl}</button></div>')
+        _kb_dock = ('<div class="kb-dock" id="numKb">' + _kb_summary + _note_row + _field_tabs + _sys_bar
+                    + '<div class="numkb-head"><span id="kbTargetLabel">正在输入：<b>金额</b></span>'
+                    '<span id="kbHint"></span></div>'
+                    '<div class="numkb-grid">'
+                    + _key("1") + _key("2") + _key("3") + _key("+", "op") + _key("⌫")
+                    + _key("4") + _key("5") + _key("6") + _key("-", "op") + _kb_again
+                    + _key("7") + _key("8") + _key("9")
+                    + '<div class="kb-muldiv">' + _key("×", "op") + _key("÷", "op") + '</div>'
+                    + _kb_save
+                    + '<button type="button" data-k="clear">C</button>'
+                    + _key("0") + _key(".") + _key("=", "op")
+                    + '</div></div>')
         return (dl("cats1", cats1) + dl("cats2", cats2) +
                 '<div class="card">'
                 '<div class="grid2">'
@@ -8826,22 +11048,23 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
                     f'<button type="button" class="type-tab{" on" if t == ("借贷" if _sem in LOAN_TYPES else _sem) else ""}" data-t="{t}">{t}</button>'
                     for t in ("收入","支出","转账","借贷")) + '</div>'
                 '<select name="type" id="typeSel" style="display:none">' + topts + '</select></div>'
-                f'<div style="display:none"><label>日期时间</label><input type="datetime-local" id="tsInput" name="ts" value="{esc(ts)}" required></div>'
+                f'<div style="display:none"><label>日期时间</label><input type="datetime-local" id="tsInput" name="ts" value="{esc(ts)}"></div>'
                 f'<div class="full amount-field" style="display:flex;align-items:center;gap:10px"><button type="button" id="catPickBtn" class="chip{" on" if (r.get("cat2") or _sem in LOAN_TYPES) else ""}" style="flex:0 0 auto">{esc((r.get("cat1") + "·" + r.get("cat2")) if (_sem in LOAN_TYPES and r.get("cat2") and r.get("cat2") != r.get("cat1")) else (r.get("cat2") or (_sem if _sem in LOAN_TYPES else "选择类别")))}</button><div class="amount-wrap" style="flex:1"><span class="yen">¥</span>'
-                f'<input type="number" step="0.01" inputmode="decimal" name="amount" value="{esc(r.get("amount", ""))}" placeholder="0.00" required></div></div>'
-                '<div class="full" id="interestWrap" style="display:none;align-items:center;gap:10px"><button type="button" id="interestModeBtn" class="chip" style="flex:0 0 auto;color:var(--ink)">利息</button>'
-                f'<input type="number" step="0.01" inputmode="decimal" name="interest" placeholder="利息" value="{esc(r.get("interest", "") if r.get("interest") is not None else "")}" style="display:none;flex:1"></div>'
-                '<input type="hidden" name="interest_included" id="interestIncluded" value="0">'
+                f'<input type="text" inputmode="decimal" name="amount" data-kb-input="金额" autocomplete="off" value="{esc(_form_amount)}" placeholder="0.00"><span class="changed-dot" id="amtDot" style="display:none"></span></div>'
+                '</div>'
+                f'<div class="full" id="interestWrap" style="display:none;align-items:center;gap:10px"><button type="button" id="interestModeBtn" class="chip" style="flex:0 0 auto;color:var(--ink)">{"金额含利息" if _has_int else "利息"}</button>'
+                f'<input type="text" inputmode="decimal" name="interest" data-kb-input="利息" autocomplete="off" placeholder="利息" value="{esc(r.get("interest", "") if r.get("interest") is not None else "")}" style="{"display:none;" if not _has_int else ""}flex:1">'
+                '</div>'
+                f'<input type="hidden" name="interest_included" id="interestIncluded" value="{"1" if _has_int else "0"}">'
+                f'<div class="full" id="principalWrap" style="display:none;align-items:center;gap:10px"><span class="chip" style="flex:0 0 auto;color:var(--ink)">关联本金</span><select name="principal_of" id="principalSel" style="flex:1;min-width:0">{_prin_opts}</select></div>'
                 '</div></div>'
                 + (refund_card if _rf_of else '<input type="hidden" name="refund_of" value="">') +
-                '<div class="chips" id="fieldTabs">' + "".join(f'<button type="button" class="chip cat-cell field-tab{" on" if v and not (x == "报销" and v == "非报销") else ""}" data-f="{x}">{esc(v) if v else x}</button>' for x, v in (("账户", r.get("account","")), ("→", ""), ("账户2", r.get("account2","") or ""), ("成员", r.get("member", DEFAULT_MEMBER)), ("日期", ts[:16]), ("商家", r.get("merchant","")), ("标签", " ".join(r.get("tags") or [])), ("报销", {0: "非报销", 1: "待报销", 2: "已报销"}[_rv]), ("附件", ""))) + '</div>'
-                f'<div class="note-inline"><input name="note" value="{esc(r.get("note", ""))}" placeholder="备注（可留空）"></div>'
-                '<div class="card" id="fieldCat"><h3>分类</h3>' + cat_grid + cat_grid_inc + cat_grid_tran + cat_grid_loan +
+                '<div class="card" id="fieldCat"><h3>分类</h3>' + cat_grid + cat_grid_inc + cat_grid_tran + cat_grid_loan + recent_acct +
                 f'<div id="cat1Wrap" style="display:none"><label>大类</label><div class="combo"><input id="cat1" name="cat1" value="{esc(r.get("cat1", ""))}" placeholder="点选大类" autocomplete="off"><div class="combo-list" id="cat1List"></div></div></div>'
                 f'<div style="display:none"><label>小类</label><div class="combo"><input id="cat2" name="cat2" value="{esc(r.get("cat2", ""))}" placeholder="点选小类" autocomplete="off"><div class="combo-list" id="cat2List"></div></div></div>'
                 '</div>'
                 '<div class="card" id="fieldAcct" style="display:none"><h3>账户</h3><div class="grid2">'
-                f'<div style="display:none"><label id="acctLabel">账户</label><div class="combo"><input id="account" name="account" value="{esc(r.get("account", ""))}" required autocomplete="off" placeholder="输入搜账户"><div class="combo-list" id="accountList"></div></div></div>'
+                f'<div style="display:none"><label id="acctLabel">账户</label><div class="combo"><input id="account" name="account" value="{esc(r.get("account", ""))}" autocomplete="off" placeholder="输入搜账户"><div class="combo-list" id="accountList"></div></div></div>'
                 f'<div id="acct2Wrap" style="display:none"><label>转入账户</label><div class="combo"><input id="account2" name="account2" value="{esc(r.get("account2", "") or "")}" autocomplete="off" placeholder="输入搜账户"><div class="combo-list" id="account2List"></div></div></div>'
 
                 '<div class="full"><div id="acctChips">' + acct_chips + '</div></div>'
@@ -8857,14 +11080,18 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
                 f'<div class="full" id="fieldReimburse" style="display:none"><div class="chips" id="reimburseChips">'
                 + "".join(f'<button type="button" class="chip cat-cell{" on" if v == _rv else ""}" data-v="{v}">{lbl}</button>'
                           for v, lbl in ((0, "非报销"), (1, "待报销"), (2, "已报销")))
-                + f'</div></div><div style="display:none"><label>报销状态</label><select name="reimburse">{ropts}</select></div></div></details>' + cat_js)
+                + f'</div></div><div style="display:none"><label>报销状态</label><select name="reimburse">{ropts}</select></div></div></details>'
+                + _attach_add_block()
+                + '<div class="card" id="noteTabsHome" style="display:none"></div>'
+                + _kb_dock + cat_js)
 
     def _add_form(self, recs, get):
         ledger = get("ledger", default_ledger())
         if ledger == ALL_LEDGERS:
             ledger = default_ledger()
         pre = {}
-        _last = max((x for x in recs if x["type"] == "支出"), key=lambda x: x["ts"], default=None)
+        _cont = get("cont", "") == "1"  # 保存并继续回来：只保留 URL 带的类型/账户/成员/类别
+        _last = None if _cont else max((x for x in recs if x["type"] == "支出"), key=lambda x: x["ts"], default=None)
         if _last:
             pre = {"cat1": _last.get("cat1", ""), "cat2": _last.get("cat2", ""), "account": _last.get("account", ""), "member": _last.get("member", DEFAULT_MEMBER), "merchant": _last.get("merchant", "")}
             # 上一笔没填类别时，类别预填回退到最近一笔有类别的支出，避免"选择类别"与空类别传染
@@ -8893,16 +11120,22 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
                 pre = {"type": "支出"}
         else:
             # URL 预填：type/account/account2/amount/cat1/cat2（信用卡看板「还款」跳转账页、默认转账类别）
-            for _k in ("type", "account", "account2", "amount", "cat1", "cat2", "member"):
+            for _k in ("type", "account", "account2", "amount", "cat1", "cat2", "member", "merchant"):
                 _v = get(_k, "")
                 if _v:
                     pre[_k] = _v  # URL 显式指定优先（如账户页「记一笔」带账户）
-        body = ('<form method="post" action="/add" id="addForm" enctype="multipart/form-data">'
-                + self._form_fields(recs, pre)
-                + _attach_add_block() +
-                '<div class="form-actions" style="display:flex;gap:8px">'
-                '<button type="button" id="clearDefaultsBtn" class="btn btn-ghost" style="flex:1;width:auto;padding:13px 8px">清空默认</button>'
-                '<button type="submit" style="flex:2;width:auto">保存</button></div></form>')
+            # URL 指定了与上一笔不同的类别/类型且没带商家：上一笔商家不跟过来
+            if not get("merchant", "") and (get("cat2", "") or get("type", "")):
+                _lc1 = (_last or {}).get("cat1", "")
+                _lc2 = (_last or {}).get("cat2", "")
+                if get("type", "支出") != "支出" or (get("cat2", "") and (pre.get("cat1", "") != _lc1 or pre.get("cat2", "") != _lc2)):
+                    pre["merchant"] = ""
+        body = (saved_toast(recs, get("saved", ""))
+                + '<form method="post" action="/add" id="addForm" enctype="multipart/form-data">'
+                + self._form_fields(recs, pre, mode="add") +
+                '<div style="text-align:right;margin-top:8px">'
+                '<button type="button" id="clearDefaultsBtn" class="btn btn-ghost btn-sm" style="width:auto;padding:6px 14px">清空默认</button></div>'
+                '</form>')
         self._send(page("记退款" if _is_refund else "记一笔", "", body, tab="add",
                         ledger_html=ledger_select(recs, ledger, attrs=' form="addForm"')))
 
@@ -8923,23 +11156,53 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
         _imain = interest_main(recs, r)
         if r.get("interest_of"):
             if _imain:
+                _main_amt = (f'本金 ¥0.00 利息 ¥{money(abs(_imain.get("interest") or 0))}'
+                             if is_zero_interest_main(_imain)
+                             else f'¥{money(_imain["amount"])}')
                 _int_html = ('<div class="card"><b>利息</b> <span class="muted">关联主记录：</span>'
                              f'<a href="/record?id={quote(_imain["uuid"])}">'
                              f'{esc(effective_type(_imain))} {esc(cat_label(_imain))} '
-                             f'¥{money(_imain["amount"])} {esc(_imain["ts"][:10])}</a></div>')
+                             f'{_main_amt} {esc(_imain["ts"][:10])}</a></div>')
             else:
                 _int_html = ('<div class="card"><b>利息</b> '
                              '<span class="muted">关联的原借贷记录已迁移/删除，这笔利息独立保留</span></div>')
         _ilinked = linked_interest(recs, r)
         if _ilinked:
             _int_html += ('<div class="card"><b>关联利息</b> ' + "；".join(
-                f'<a href="/record?id={quote(x["uuid"])}">{esc(cat_label(x))} '
-                f'¥{money(x["amount"])}</a>' for x in _ilinked) + '</div>')
+                f'<a href="/record?id={quote(x["uuid"])}">{esc(x["ts"][:10])} '
+                f'{esc(cat_label(x))} ¥{money(x["amount"])}</a>'
+                for x in _ilinked) + '</div>')
+        # 关联本金双向互看：0 主记录/还款/收款 -> 原借入/借出；
+        # 利息行经 0 主记录 -> 原本金；本金 -> 挂着的还款/只还利息记录
+        _prin = principal_record(recs, r)
+        if _prin is None and _imain is not None:
+            _prin = principal_record(recs, _imain)
+        if _prin is not None:
+            _int_html += ('<div class="card"><b>关联本金</b> '
+                          f'<a href="/record?id={quote(_prin["uuid"])}">'
+                          f'{esc(effective_type(_prin))} ¥{money(_prin["amount"])} '
+                          f'{esc(_prin["ts"][:10])} {esc(loan_counterparty(_prin))}</a></div>')
+        _plinked = linked_principal_records(recs, r)
+        if _plinked:
+            def _plabel(x):
+                if is_zero_interest_main(x):
+                    return (f'{esc(x["ts"][:10])} {esc(effective_type(x))} '
+                            f'利息 ¥{money(abs(x.get("interest") or 0))}')
+                _s = f'{esc(x["ts"][:10])} {esc(effective_type(x))} ¥{money(x["amount"])}'
+                if x.get("interest"):
+                    _s += f' 利息 ¥{money(abs(x["interest"]))}'
+                return _s
+            _int_html += ('<div class="card"><b>关联还款/利息</b> ' + "；".join(
+                f'<a href="/record?id={quote(x["uuid"])}">{_plabel(x)}</a>'
+                for x in _plinked) + '</div>')
         if r.get("interest") is not None:
             rows.insert(2, ("利息", f"¥{money(r['interest'])}"))
+        _disp_amt = abs(r.get("interest") or 0) if is_zero_interest_main(r) else r["amount"]
+        if is_zero_interest_main(r):
+            rows.insert(2, ("本金", "¥0.00"))
         body = (f'<div class="card"><div style="display:flex;justify-content:space-between;align-items:center">'
                 f'<b class="amt-cat-title {_cls}" style="font-size:18px">{esc(cat_label(r))}</b>'
-                f'<b class="amt-{_cls}" style="font-size:26px">{sign}{money(r["amount"])}</b></div></div>'
+                f'<b class="amt-{_cls}" style="font-size:26px">{sign}{money(_disp_amt)}</b></div></div>'
                 '<div class="card">' + "".join(
                     f'<div style="display:flex;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--line)">'
                     f'<span>{k}</span><span class="muted">{esc(v)}</span></div>' for k, v in rows if v) + '</div>'
@@ -9011,6 +11274,14 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
         if _led and _led in all_ledger_names(recs) and _led != r.get("ledger", ""):
             new = dict(r, ledger=_led, updated_at=now_str())
             append_record(new)
+            # 0 本金+利息成对迁移账本，不拆对
+            _pair = linked_interest(recs, r)
+            _im = interest_main(recs, r)
+            if _im and is_zero_interest_main(_im):
+                _pair = _pair + [_im]
+            for _x in _pair:
+                if _x.get("ledger") != _led:
+                    append_record(dict(_x, ledger=_led, updated_at=now_str()))
         self._redirect("/record?id=" + quote(uid))
 
     def _edit_form(self, recs, get):
@@ -9018,6 +11289,12 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
         r = next((x for x in recs if x["uuid"] == uid), None)
         if not r:
             self._send(page("改一笔", "", '<div class="empty">找不到这笔记录</div>'))
+            return
+        # 0 本金+利息成对操作：编辑利息行进借贷页改主记录（本金+利息）
+        _imain0 = interest_main(recs, r)
+        if _imain0 and is_zero_interest_main(_imain0):
+            _cp = "&copy=1" if get("copy", "") == "1" else ""
+            self._redirect(f"/edit?id={quote(_imain0['uuid'])}{_cp}")
             return
         _is_copy = get("copy", "") == "1"
         extra = ""
@@ -9041,22 +11318,28 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
         _id_field = "" if _is_copy else f'<input type="hidden" name="id" value="{esc(uid)}">'
         _title = "复制一笔" if _is_copy else "改一笔"
         _btn = "保存副本" if _is_copy else "保存修改"
-        _foot = ('<div style="display:flex;gap:8px;margin-top:8px">'
-                 f'<a class="btn btn-danger btn-sm" style="flex:1;text-align:center" '
-                 f'href="/delete?id={esc(uid)}">删除这笔</a>'
-                 f'<a class="btn btn-ghost btn-sm" style="flex:1;text-align:center" '
-                 f'href="/record?id={esc(uid)}">返回详情</a></div>') if not _is_copy else ""
-        # 复制：字段全预填原笔，日期改当前时间（ts 留空由表单填 now），保存走 /add 新建不改原笔
-        _form_r = dict(r, ts="") if _is_copy else r
+        _src = ""
+        if _is_copy:
+            _ts = r.get("ts", "")
+            _md = f"{int(_ts[5:7])}月{int(_ts[8:10])}日" if len(_ts) >= 10 else ""
+            _cat = r.get("cat2") or r.get("cat1") or ""
+            if r.get("cat1") and r.get("cat2") and r["cat1"] != r["cat2"]:
+                _cat = r["cat1"] + "·" + r["cat2"]
+            _src = (f'<div class="copy-src">复制自 {_md} {esc(_cat)} '
+                    f'¥{money(r["amount"])} · 日期已改现在 · 附件不带 · 报销已重置</div>')
+            _foot = ""
+        else:
+            _foot = ('<div style="text-align:center;margin-top:10px">'
+                     f'<a class="btn btn-danger btn-sm" href="/delete?id={esc(uid)}">删除这笔</a></div>')
+        # 复制：字段预填原笔，日期改当前时间、报销重置非报销、附件不带，保存走 /add 新建不改原笔
+        _form_r = dict(r, ts="", reimburse=0) if _is_copy else r
         body = (f'<form method="post" action="{_act}" id="editForm" enctype="multipart/form-data">'
                 f'{_id_field}'
                 f'<input type="hidden" name="back" value="{esc(back)}">'
-                + extra
-                + self._form_fields(recs, _form_r)
+                + _src + extra
+                + self._form_fields(recs, _form_r, mode="copy" if _is_copy else "edit")
                 + att
-                + _attach_add_block()
-                + f'<div class="form-actions"><button type="submit">{_btn}</button>'
-                + _foot + '</div></form>')
+                + _foot + '</form>')
         self._send(page(_title, "", body, tab="add",
                         ledger_html=ledger_select(recs, r["ledger"], attrs=' form="editForm"')))
 
@@ -9084,16 +11367,38 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
             f'border-bottom:1px solid var(--line)"><span>{k}</span>'
             f'<span class="muted">{esc(v)}</span></div>'
             for k, v in rows if v)
-        if _ilinked or _imain:
+        _zero_pair = is_zero_interest_main(r) or \
+            bool(_imain and is_zero_interest_main(_imain))
+        if _zero_pair and (_ilinked or _imain):
+            _q = ("这笔是 0 本金 + 利息成对记录"
+                  f"（本金 ¥0.00、利息 ¥{money(abs((r if is_zero_interest_main(r) else _imain).get('interest') or 0))}），"
+                  "删除时两条一起删除。")
+            body = ('<div class="card"><h3>删掉这笔？</h3>'
+                    f'<p>{_q}</p>'
+                    '<p class="muted">删除后进回收站，可在设置→回收站恢复（成对恢复）。</p>'
+                    + detail + '</div>'
+                    f'<form method="post" action="/delete">'
+                    f'<input type="hidden" name="id" value="{esc(uid)}">'
+                    f'<input type="hidden" name="confirm_token" value="{new_confirm_token()}">'
+                    '<div class="form-actions" style="display:flex;gap:8px;flex-wrap:wrap">'
+                    '<button type="submit" name="interest_action" value="both" '
+                    'class="danger" style="flex:1">成对一起删除</button>'
+                    f'<a class="btn btn-ghost btn-sm" style="flex:1" '
+                    f'href="/record?id={esc(uid)}">取消删除</a>'
+                    '</div></form>')
+        elif _ilinked or _imain:
             if _ilinked:
                 _q = (f"这笔是借贷主记录，关联 {len(_ilinked)} 笔利息"
                       f"（合计 ¥{money(sum(dec(x['amount']) for x in _ilinked))}）。"
                       "只删主记录的话利息保留并解除关联；也可以一起删除。")
                 _keep_label, _both_label = "只删主记录，保留利息", "主记录和利息一起删"
             else:
+                _paired = r.get("ts") == _imain.get("ts")
                 _q = (f"这笔是利息，关联主记录 {effective_type(_imain)} "
                       f"¥{money(_imain['amount'])} {esc(_imain['ts'][:10])}。"
-                      "只删利息的话解除关联、主记录利息清零；也可以一起删除。")
+                      + ("只删利息的话解除关联、主记录利息清零；也可以一起删除。"
+                         if _paired else
+                         "只删利息的话解除关联，本金记录保留；也可以一起删除。"))
                 _keep_label, _both_label = "只删利息，保留主记录", "利息和主记录一起删"
             body = ('<div class="card"><h3>删掉这笔？</h3>'
                     f'<p>{_q}</p>'
@@ -9159,6 +11464,8 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
             _ia = get("interest_action", "keep")
             _ilinked = linked_interest(recs, r)
             _imain = interest_main(recs, r)
+            if is_zero_interest_main(r) or (_imain and is_zero_interest_main(_imain)):
+                _ia = "both"  # 0 本金+利息成对删除，不单独留一条
             if _ia == "both":
                 for x in _ilinked:
                     append_record(dict(x, deleted=True, updated_at=now_str()))
@@ -9167,7 +11474,8 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
             else:
                 for x in _ilinked:
                     append_record(dict(x, interest_of=None, updated_at=now_str()))
-                if _imain:
+                if _imain and r.get("ts") == _imain.get("ts"):
+                    # 同时间配对利息删掉才清主记录镜像；分期历史利息只解除关联
                     append_record(dict(_imain, interest=None, updated_at=now_str()))
             if get("restore_reimburse", "") == "1":
                 for x in reimburse_linked(recs, r):
@@ -9224,16 +11532,40 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
         scope = get("scope", "month")
         ledger = get("ledger", "")
         ym = get("ym", "")
+        if scope == "search":
+            rows, _sp = search_filter(recs, get)
+            rows = sorted(rows, key=lambda r: r["ts"])
+            by_uuid = {r["uuid"]: r for r in recs}
+            data = write_xlsx([EXPORT_HEADERS] + [record_to_row(r, by_uuid) for r in rows], EXPORT_HEADERS)
+            _tag = _sp["q"] or "搜索结果"
+            name = f"记账导出_{_tag}.xlsx"
+            _qs = "&".join(f"{k}={quote(str(v))}" for k, v in
+                           (("q", _sp["q"]), ("type", _sp["type"]), ("start", _sp["start"]),
+                            ("end", _sp["end"]), ("ledger", _sp["ledger"]), ("rb", _sp["rb"]),
+                            ("cat", _sp["cat_raw"]), ("ent", _sp["ent_raw"])) if v)
+            if _sp["refund_only"]: _qs += "&refund=1"
+            if _sp["no_refund"]: _qs += "&norefund=1"
+            if _sp["stats_excl"]: _qs += "&statsexcl=1"
+            if _sp["attach_only"]: _qs += "&attach=1"
+            q = f"scope=search&{_qs}"
+            return self._export_page(data, name, len(rows), q, get)
         rows = recs
         if ledger:
             rows = [r for r in rows if r["ledger"] == ledger]
+        _rs, _re = get("start", ""), get("end", "")
         if scope == "month" and ym:
             rows = [r for r in rows if r["ts"].startswith(ym)]
+        elif scope == "range" and _rs and _re:
+            rows = [r for r in rows if _rs <= r["ts"][:10] <= _re]
         rows = sorted(rows, key=lambda r: r["ts"])
         by_uuid = {r["uuid"]: r for r in recs}
         data = write_xlsx([EXPORT_HEADERS] + [record_to_row(r, by_uuid) for r in rows], EXPORT_HEADERS)
-        name = f"记账导出_{ledger or '全部'}_{ym or '全部'}.xlsx"
-        q = f"scope={scope}&ledger={quote(ledger)}&ym={ym}"
+        _tag = f"{_rs}~{_re}" if scope == "range" and _rs else (ym or "全部")
+        name = f"记账导出_{ledger or '全部'}_{_tag}.xlsx"
+        q = f"scope={scope}&ledger={quote(ledger)}&ym={ym}&start={_rs}&end={_re}"
+        return self._export_page(data, name, len(rows), q, get)
+
+    def _export_page(self, data, name, nrows, q, get):
         if get("save"):
             out_dir = os.path.join(HERE, "exports")
             os.makedirs(out_dir, exist_ok=True)
@@ -9242,22 +11574,22 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
                 f.write(data)
             body = (f'<div class="hero"><div class="k">导出完成</div>'
                     f'<div class="big" style="font-size:20px">{esc(name)}</div>'
-                    f'<div class="sub">{len(rows)} 笔，已保存到同步文件夹 exports 目录，'
+                    f'<div class="sub">{nrows} 笔，已保存到同步文件夹 exports 目录，'
                     f'手机同步后在记账文件夹的 exports 里找。</div>'
                     f'<div class="note">{esc(out_path)}</div></div>'
-                    f'<p><a class="btn" href="/export?{q}">直接下载</a> '
-                    f'<a class="small" href="/month">返回明细</a></p>')
+                    f'<div class="top-actions export-actions"><a class="btn" href="/export?{q}">直接下载</a>'
+                    f'<a class="btn btn-outline" href="/month">返回明细</a></div>')
             self._send(page("导出 Excel", "", body, tab="month"))
             return
         if get("page"):
             body = (f'<div class="hero"><div class="k">导出 Excel</div>'
                     f'<div class="big" style="font-size:20px">{esc(name)}</div>'
-                    f'<div class="sub">{len(rows)} 笔</div>'
+                    f'<div class="sub">{nrows} 笔</div>'
                     f'<div class="note">App 内点直接下载没反应时，用保存到同步文件夹，'
                     f'同步后到记账文件夹 exports 里打开。</div></div>'
-                    f'<p><a class="btn" href="/export?{q}">直接下载</a> '
-                    f'<a class="btn" href="/export?save=1&{q}">保存到同步文件夹</a></p>'
-                    f'<p><a class="small" href="/month">返回明细</a></p>')
+                    f'<div class="top-actions export-actions"><a class="btn" href="/export?{q}">直接下载</a>'
+                    f'<a class="btn" href="/export?save=1&{q}">保存到同步文件夹</a>'
+                    f'<a class="btn btn-outline" href="/month">返回明细</a></div>')
             self._send(page("导出 Excel", "", body, tab="month"))
             return
         self._send(data, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", name)
@@ -9507,6 +11839,7 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
 
     @_serialized
     def do_POST(self):
+        maybe_reload_config()
         recs = load_records()
         u = urlparse(self.path)
         if u.path == "/settings/spaces/import":
@@ -9889,6 +12222,61 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
             except Exception as _ex:
                 self._redirect("/settings/attach?err=" + quote("清理失败：" + str(_ex)))
             return
+        if (u.path == "/settings" or u.path.startswith("/settings/")) \
+                and get("action") in ("reorder_accounts", "reorder_cats"):
+            # 拖拽排序（2026-12-24）：前端 POST 新顺序 JSON，只改 config 顺序不动数据
+            try:
+                _names = [str(x) for x in json.loads(get("names", "[]"))]
+            except (ValueError, TypeError):
+                _names = []
+            if get("action") == "reorder_accounts":
+                _valid = set(settings_accounts(recs))
+                _cur = [a for a in CONFIG.get("account_order", []) if a in _valid]
+                _new = [a for a in _names if a in _valid]
+                CONFIG["account_order"] = _new + [a for a in _cur if a not in _new]
+                save_config()
+                self._redirect("/settings/accounts?saved=1")
+            else:
+                _kind = get("kind", "")
+                if _kind in ("expense", "income"):
+                    _cats = CONFIG.setdefault("categories", {})
+                    _d = cat_dict(_kind, _cats.get(_kind))
+                    # 配置表为空（走程序默认）或名字对不上时不写，避免把默认类别写没
+                    if _d and all(k in _d for k in _names):
+                        _cats[_kind] = {k: _d[k] for k in _names} | \
+                                       {k: v for k, v in _d.items() if k not in _names}
+                        save_config()
+                self._redirect("/settings/cats?saved=1")
+            return
+        if u.path == "/settings/cats" and get("action") in ("orphan_add_back", "orphan_migrate"):
+            _kind, _big, _sub = get("kind"), get("big"), get("sub")
+            try:
+                if _kind not in ("expense", "income", "transfer") or not _big:
+                    raise ValueError("参数不对")
+                if get("action") == "orphan_add_back":
+                    _cats = CONFIG.setdefault("categories", {})
+                    if _kind == "expense":
+                        _d = _cats.setdefault("expense", {})
+                    else:
+                        _d = cat_dict(_kind, _cats.get(_kind))
+                        _cats[_kind] = _d
+                    _subs = _d.setdefault(_big, [])
+                    if _sub and _sub not in _subs:
+                        _subs.append(_sub)
+                    save_config()
+                else:
+                    _tbig, _, _tsub = get("target").partition("|")
+                    if not _tbig or not _tsub:
+                        raise ValueError("请选择迁移目标")
+                    migrate_entity(recs,
+                        {"kind": "category", "cat_kind": _kind + "2",
+                         "parent": _big, "name": _sub},
+                        {"kind": "category", "cat_kind": _kind + "2",
+                         "parent": _tbig, "name": _tsub})
+                self._redirect("/settings/cats?saved=1")
+            except Exception as _ex:
+                self._redirect("/settings/cats?err=" + quote(str(_ex)))
+            return
         if (u.path == "/settings" or u.path.startswith("/settings/")) and get("action") in ("restore_defaults", "clear_custom"):
             import copy as _copy
             if get("action") == "restore_defaults":
@@ -10086,12 +12474,25 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
             "reimburse_of": old.get("reimburse_of") if old else None,
             # 编辑利息行保留关联主记录（复制走 /add 不带关联，成独立一笔）
             "interest_of": old.get("interest_of") if old else None,
+            # 关联本金：表单选择（默认最近未还）；非还款/收款不挂
+            "principal_of": (_g("principal_of", "") or None),
             "source": old.get("source", "manual") if old else "manual",
             "updated_at": now_str(),
             "deleted": False,
         }
         # 借贷并入转账：表单语义类型借入/借出/还款/收款落库为 type=转账+cat1
         normalize_record_type(rec)
+        if effective_type(rec) in ("还款", "收款"):
+            _pid = rec.get("principal_of")
+            _prec = next((x for x in recs if x["uuid"] == _pid), None) if _pid else None
+            if _pid and (not _prec or _prec["uuid"] not in
+                         {x["uuid"] for x in principal_candidates(recs, rec)}):
+                # 选的本金与对方账户/方向对不上：编辑未改对方时保留旧关联，否则清掉不乱挂
+                rec["principal_of"] = (old.get("principal_of")
+                                       if old and loan_counterparty(old) == loan_counterparty(rec)
+                                       else None)
+        else:
+            rec["principal_of"] = None
         # 类别兜底：cat2 为空补默认小类（小类必填，借贷默认同名）
         if not rec.get("cat2"):
             _tc = CONFIG.get("categories", {})
@@ -10168,8 +12569,21 @@ if(tagsBox){markTagChips();tagsBox.addEventListener("click",function(ev){var t=e
                 self._redirect(quote(_uq2(_bk), safe="/?&=%:"))
             else:
                 self._redirect(f"/record?id={quote(rec['uuid'])}")
+        elif _g("save_continue", "") == "1":
+            # 保存并继续：回记一笔，保留类型/账户/成员/账本/类别/商家（类别不变商家保留，换类别前端自动清），金额备注标签附件清空、日期现在
+            _q = (f"/add?cont=1&ledger={quote(rec['ledger'])}"
+                  f"&type={quote(effective_type(rec))}"
+                  f"&account={quote(rec.get('account') or '')}"
+                  f"&account2={quote(rec.get('account2') or '')}"
+                  f"&member={quote(rec.get('member') or '')}"
+                  f"&merchant={quote(rec.get('merchant') or '')}"
+                  f"&cat1={quote(rec.get('cat1') or '')}"
+                  f"&cat2={quote(rec.get('cat2') or '')}"
+                  f"&saved={quote(rec['uuid'])}")
+            self._redirect(_q)
         else:
-            self._redirect(f"/month?ledger={quote(rec['ledger'])}&ym={rec['ts'][:7]}")
+            self._redirect(f"/month?ledger={quote(rec['ledger'])}&ym={rec['ts'][:7]}"
+                           f"&saved={quote(rec['uuid'])}")
 
 
 def main():

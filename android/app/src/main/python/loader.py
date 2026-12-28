@@ -16,15 +16,21 @@ import json
 import os
 import runpy
 import shutil
+import socket
 import threading
+import urllib.request
 import traceback
 
 # 手机上的默认记账文件夹（英文路径）。两端路径可以不同，
 # 由用户选择，或按自己的习惯放在本机存储里。
 DEFAULT_DIR = "/storage/emulated/0/bookkeeping"
-PORT = 8899
+# 自动选端口：先试 8899，被其他服务占用（如 VNT 模块管理面板固定用 8899）
+# 就依次换 18899、28899、38899，避免和别的服务撞端口打不开。
+CANDIDATE_PORTS = (8899, 18899, 28899, 38899)
+PORT = CANDIDATE_PORTS[0]
 
-_state = {"dir": DEFAULT_DIR, "thread": None, "error": None, "bundled_app": ""}
+_state = {"dir": DEFAULT_DIR, "thread": None, "error": None, "bundled_app": "",
+          "port": None}
 _lock = threading.Lock()
 
 
@@ -56,6 +62,41 @@ def error_summary():
     return lines[-1] if lines else err
 
 
+def get_port():
+    """实际选定的服务端口（未启动时返回首选端口）。"""
+    return _state.get("port") or PORT
+
+
+def _is_bookkeeping(port):
+    """探活识别：/month 返回 200 且页面带记账标记，才算记账服务本身。"""
+    try:
+        with urllib.request.urlopen(
+                "http://127.0.0.1:%d/month" % port, timeout=1) as r:
+            if r.status != 200:
+                return False
+            body = r.read(65536).decode("utf-8", "ignore")
+            return "bk-mode" in body or "记账" in body
+    except Exception:
+        return False
+
+
+def _pick_port():
+    """依次试候选端口：空闲的直接用；被记账服务本身占的也用；
+    被其他服务占的跳过。全部被占则报错说明。"""
+    for port in CANDIDATE_PORTS:
+        sock = socket.socket()
+        try:
+            sock.bind(("127.0.0.1", port))
+            return port
+        except OSError:
+            if _is_bookkeeping(port):
+                return port
+        finally:
+            sock.close()
+    raise OSError("候选端口 %s 都被其他服务占用，记账服务无法启动"
+                  % "/".join(str(p) for p in CANDIDATE_PORTS))
+
+
 def is_running():
     t = _state.get("thread")
     return bool(t and t.is_alive())
@@ -69,7 +110,7 @@ def _bundled_config():
         "historical_ledgers": [],
         "host": "0.0.0.0",
         "ledgers": ["日常账本"],
-        "port": 8899,
+        "port": PORT,
         "statement_day": {},
     }
 
@@ -126,12 +167,12 @@ def _prepare():
     else:
         cfg = _bundled_config()
     cfg["host"] = "127.0.0.1"
-    cfg["port"] = PORT
+    cfg["port"] = get_port()
     cfg["data_file"] = ext_records
     with open(os.path.join(work, "config.json"), "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=1)
     os.environ["BOOKKEEP_DATA"] = ext_records
-    os.environ["BOOKKEEP_PORT"] = str(PORT)
+    os.environ["BOOKKEEP_PORT"] = str(get_port())
     os.environ["BOOKKEEP_HOME"] = ext_dir  # 让 app.py 用外部目录算 spaces/attachments 路径
     return os.path.join(work, "app.py")
 
@@ -150,6 +191,11 @@ def start_server():
         if is_running():
             return True
         _state["error"] = None
+        try:
+            _state["port"] = _pick_port()
+        except Exception:
+            _state["error"] = traceback.format_exc()
+            return False
         t = threading.Thread(target=_run, daemon=True, name="bookkeeping-server")
         # 先记录线程再启动，避免并发的第二次调用误判为“未运行”。
         _state["thread"] = t

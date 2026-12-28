@@ -25,7 +25,10 @@ import com.chaquo.python.Python;
 import com.chaquo.python.PyObject;
 
 import java.io.File;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
@@ -36,8 +39,15 @@ public class MainActivity extends Activity {
     /** 手机上的默认记账文件夹（英文路径）。两端路径可以不同，
      * 由用户选择，或按自己的习惯放在本机存储里。 */
     public static final String DEFAULT_DIR = "/storage/emulated/0/bookkeeping";
-    private static final int PORT = 8899;
-    private static final String BASE_URL = "http://127.0.0.1:" + PORT;
+    // 自动选端口：与 loader.py 的候选一致。8899 被其他服务占用
+    // （如 VNT 模块管理面板）时，记账服务自动落到后面的端口，
+    // 界面逐个探活识别记账页面，找到哪个用哪个。
+    private static final int[] CANDIDATE_PORTS = {8899, 18899, 28899, 38899};
+    private volatile int selectedPort = CANDIDATE_PORTS[0];
+
+    private String baseUrl() {
+        return "http://127.0.0.1:" + selectedPort;
+    }
     private static final int REQ_NOTIFICATION = 1001;
     private static final int REQ_STORAGE = 1002;
 
@@ -364,7 +374,7 @@ public class MainActivity extends Activity {
                     findViewById(R.id.status_panel).setVisibility(View.GONE);
                     webView.setVisibility(View.VISIBLE);
                     setupWebViewOnce();
-                    webView.loadUrl(BASE_URL + "/");
+                    webView.loadUrl(baseUrl() + "/");
                 } else {
                     StringBuilder msg = new StringBuilder();
                     msg.append("记账服务没起来。\n")
@@ -396,17 +406,45 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 逐个候选端口探活：/month 返回 200 且页面带记账标记才算找到，
+     * 避免把占用 8899 的其他服务（如 VNT 面板）误认成记账服务。 */
     private boolean probe() {
+        for (int port : CANDIDATE_PORTS) {
+            if (probePort(port)) {
+                selectedPort = port;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean probePort(int port) {
+        HttpURLConnection c = null;
         try {
-            HttpURLConnection c = (HttpURLConnection)
-                    new URL(BASE_URL + "/month").openConnection();
+            c = (HttpURLConnection) new URL(
+                    "http://127.0.0.1:" + port + "/month").openConnection();
             c.setConnectTimeout(1000);
-            c.setReadTimeout(1000);
-            int code = c.getResponseCode();
-            c.disconnect();
-            return code == 200;
+            c.setReadTimeout(1500);
+            if (c.getResponseCode() != 200) {
+                return false;
+            }
+            StringBuilder body = new StringBuilder();
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                    c.getInputStream(), StandardCharsets.UTF_8))) {
+                char[] buf = new char[4096];
+                int n;
+                while ((n = r.read(buf)) > 0 && body.length() < 65536) {
+                    body.append(buf, 0, n);
+                }
+            }
+            String html = body.toString();
+            return html.contains("bk-mode") || html.contains("记账");
         } catch (IOException e) {
             return false;
+        } finally {
+            if (c != null) {
+                c.disconnect();
+            }
         }
     }
 
